@@ -28,6 +28,7 @@
 | --- | --- | --- |
 | 时间格式、阶段和标量校正 | [schemes](../solver/schemes/registry.py)、[Model 协议](../solver/model.py)、[数值说明](numerics.md) | 六种格式共用空间离散模型接缝，不在格式中复制 FEM/MAC 专属公式 |
 | 动量表示或 FEM 对流/SAV 功 | [共同动量 adapter](../solver/momentum.py)、[FEM 弱载荷 adapter](../solver/fem/momentum.py)、下文 FEM 章节 | 物理装配和表示转换分别维护；完整残差与约束检查保留 |
+| MAC 移位 Stokes 后端与线程配置 | [MACOperators](../solver/mac/operators.py)、[TensorStokes](../solver/mac/tensor_stokes.py)、[数值说明](numerics.md#空间算子与-stokes-求解) | 稀疏直接仍是模型默认；预条件与线程不改变真实 Schur 算子或完整约束 |
 | I/PI 配置与序列化 | [公共控制器](../solver/adaptivity/__init__.py)；`experiments/controllers.py` 为本地配置 adapter | 实验默认值与启用策略留在本地实验配置中 |
 | 运行身份、保存、复用、完成状态 | [run_support/records.py](../run_support/records.py)、[source.py](../run_support/source.py)、下文记录章节 | 显式来源范围；旧可选键、失败前缀、专属表示校验保留 |
 | 网格、布局、压力标签、读取重建 | 各实验 `records.py` / `representation.py` / `reconstruct.py` | 读取实际保存网格；区分阶段乘子与瞬时半离散压力 |
@@ -178,6 +179,11 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   内部复系数和 FEM 的完整 P2 分量系数不能互相当作相同数组使用。
 - 移位 Stokes 缓存使用精确系数键；改变网格需要新建模型。直接、张量、recycled、PETSc
   等后端按各空间离散的约定实现，不能用近似步长或较弱的残差检查冒充等价加速。
+  MAC 的张量后端用 `TensorStokes(grid, ...)` 创建不预组装稀疏矩阵的 MAC 算子；
+  [MACNavierStokes](../solver/mac_ns.py) 在构造时注入该后端并共享算子对象，以使阶段和诊断
+  走同一套 `apply_K/D/G` stencils。现有 `TensorStokes(operators)` 保留传入的算子；
+  显式访问 `ops.K/D/G` 仍会组装相应稀疏矩阵。平行壁面预条件及最近移位缓存由
+  [内部模块](../solver/mac/_wall_preconditioner.py) 持有，FFT workers 的作用域只在张量求解内。
 - 弱不可压约束残差与物理散度分别保存和检查；压力零均值按物理积分定义。自然流出压力
   不沿用封闭域规范。具体矩阵、缓存、残差及可选依赖见各模型文档。
 

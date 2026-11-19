@@ -18,12 +18,37 @@
 (mI+\kappa K)U+Gq=b,\qquad DU=0.
 \]
 
-删去一个压力自由度及一个线性相关的散度约束，求解后把压力平移到零均值，并检查**全部**散度行和完整动量残差。不是压力校正分裂。阶段矩阵中的 q=τπ；输出的 π 是增量压力乘子。
+稀疏直接法删去一个压力自由度及一个线性相关的散度约束。两种后端都将压力归一到零均值，
+检查**全部**散度行和完整动量残差；不是压力校正分裂。阶段矩阵中的 q=τπ；输出的 π 是增量压力乘子。
 
 上述消元与稀疏 LU 对应默认 [DirectStokes](../solver/mac/stokes.py)。可选
 [TensorStokes](../solver/mac/tensor_stokes.py)用 DST/DCT 求速度移位算子的逆、
 预条件 CG 求真实压力 Schur 补，并对原动量与全部散度行重新检查。
-它求解同一 MAC 系统，不改变时间格式；实验入口是否开放该后端见各实验说明。
+它求解同一 MAC 系统，不改变时间格式。大网格可在构造模型时选择：
+
+```python
+from solver.mac.grid import MACGrid
+from solver.mac.tensor_stokes import TensorStokes
+from solver.mac_ns import MACNavierStokes
+
+grid = MACGrid(1024, 1024)
+backend = TensorStokes(grid, preconditioner="wall_pair", fft_workers=4)
+model = MACNavierStokes(grid, nu=0.1, backend=backend)
+```
+
+直接传网格时，速度 Laplacian、散度和梯度在推进与诊断中用 stencil 实现，不组装稀疏
+`K`、`D`、`G`。旧的 `TensorStokes(operators)` 入口保留；实验配置是否开放该后端见各实验说明。
+
+张量后端默认是 `preconditioner="poisson"`，以自由滑移模型的谱对角压力 Schur 逆
+$m(DD^\mathsf{T})^\dagger+\kappa I$（作用于零均值压力）作为预条件。`"wall_pair"` 加入两对平行壁的
+切向无滑移修正，忽略相互垂直的壁之间的耦合；每个壁向模态解一个 $2\times 2$ 系统。
+真实 Schur 算子仍用原来的无滑移速度逆，每个右端独立执行 CG。壁面预条件缓存只保留最近
+一组精确的 $(m,\kappa)$，供同移位的阶段复用；移位改变时更新，$\kappa=0$ 时仍用 Poisson 预条件。
+
+`fft_workers` 接受正整数，只设置当前求解范围内的 SciPy FFT 线程；`None` 沿用外部
+`scipy.fft.set_workers` 设置（SciPy 默认单线程）。不修改 BLAS 或 Numba 的线程配置。
+该路径适用于常系数、均匀矩形、齐次无滑移 MAC；不适用于 Channel 或其他边界模型。
+性能与容差边界见[验证记录](validation.md#mac-无矩阵张量后端与平行壁面预条件)。
 
 对流使用双控制体中心通量，减去半个双控制体散度乘以当地输运速度，使 `(N(U),U)_h=0` 在舍入误差内成立。切向虚拟值使用奇延拓；法向墙通量为零。测试用独立 NumPy 通量表达式及随机非散度自由场检查 Numba 核和反对称性。
 

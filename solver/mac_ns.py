@@ -6,6 +6,7 @@ from .core import State, Stage
 from .mac.grid import MACGrid, Array
 from .mac.operators import MACOperators
 from .mac.stokes import DirectStokes, StokesBackend, StokesResult
+from .mac.tensor_stokes import TensorStokes
 from .mac.kernels import convection
 from .model import SolveResult
 
@@ -15,7 +16,12 @@ class MACNavierStokes:
         if not np.isfinite(nu) or nu<=0: raise ValueError('nu must be positive and finite')
         self.grid=grid
         self.nu=nu
-        self.ops=MACOperators(grid)
+        if isinstance(backend, TensorStokes):
+            if backend.ops.grid != grid:
+                raise ValueError('TensorStokes grid does not match the MAC model')
+            self.ops = backend.ops
+        else:
+            self.ops = MACOperators(grid)
         self.backend=backend if backend is not None else DirectStokes(self.ops,cache_size)
         self.force=force if force is not None else lambda t: np.zeros(grid.size)
 
@@ -45,13 +51,13 @@ class MACNavierStokes:
         return total
 
     def apply_K(self, velocity: Array) -> Array:
-        return self.ops.K@velocity
+        return self.ops.apply_K(velocity)
 
     def apply_G(self, pressure: Array) -> Array:
-        return self.ops.G@np.asarray(pressure).reshape(-1)
+        return self.ops.apply_G(np.asarray(pressure))
 
     def apply_D(self, velocity: Array) -> Array:
-        return self.ops.D@velocity
+        return self.ops.apply_D(velocity)
 
     def physical_divergence_inf(self, velocity: Array) -> float:
         return self.max_abs(self.apply_D(velocity))
@@ -95,12 +101,12 @@ class MACNavierStokes:
     def diagnostics(self, state: State) -> dict[str,float]:
         velocity=self.vector(state)
         kinetic=.5*self.grid.inner(velocity,velocity)
-        linear_velocity=self.ops.K@velocity
+        linear_velocity=self.apply_K(velocity)
         h1_seminorm_squared=self.grid.inner(velocity,linear_velocity)
         # Power is the instantaneous work of the body force; dissipation is the viscous
         # quadratic form, which `K` already expresses as the discrete gradient energy.
         return {'kinetic':kinetic,'modified_energy':kinetic+.5*(state.r-1)**2,
-                'divergence_inf':float(np.max(np.abs(self.ops.D@velocity))),
+                'divergence_inf':self.physical_divergence_inf(velocity),
                 'h1_seminorm_squared':h1_seminorm_squared,'r':state.r,
                 'angular_momentum':self.angular_momentum(velocity),
                 'power':self.grid.inner(self.force(state.t),velocity),

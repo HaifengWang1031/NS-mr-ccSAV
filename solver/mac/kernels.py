@@ -131,6 +131,35 @@ def packed_divergence_transpose_vector(
             ) / hy
     return result
 
+
+@njit(cache=True)
+def packed_laplacian(values: Array, nx: int, ny: int, hx: float, hy: float) -> Array:
+    """Apply the positive no-slip MAC vector Laplacian to packed RHS columns."""
+    result = np.empty(values.shape)
+    ax, ay = 1 / hx**2, 1 / hy**2
+    for component in range(2):
+        width, height = nx - 1 + component, ny - component
+        offset = component * (nx - 1) * ny
+        for j in range(height):
+            for i in range(width):
+                k = offset + j * width + i
+                wall_x = component == 1 and (i == 0 or i == width - 1)
+                wall_y = component == 0 and (j == 0 or j == height - 1)
+                diagonal = (2 + wall_x) * ax + (2 + wall_y) * ay
+                for c in range(values.shape[1]):
+                    value = diagonal * values[k, c]
+                    if i:
+                        value -= ax * values[k-1, c]
+                    if i + 1 < width:
+                        value -= ax * values[k+1, c]
+                    if j:
+                        value -= ay * values[k-width, c]
+                    if j + 1 < height:
+                        value -= ay * values[k+width, c]
+                    result[k, c] = value
+    return result
+
+
 @njit(cache=True)
 def inner_faces(u: Array,v: Array,a: Array,b: Array,cell_area: float) -> float:
     total=0.0
@@ -151,5 +180,7 @@ def warmup() -> float:
     packed_divergence_vector(np.zeros(12), 3, 3, 1.0, 1.0)
     packed_divergence_transpose(np.zeros((9, 2)), 3, 3, 1.0, 1.0)
     packed_divergence_transpose_vector(np.zeros(9), 3, 3, 1.0, 1.0)
+    packed_laplacian(np.zeros((12, 1)), 3, 3, 1.0, 1.0)
+    packed_laplacian(np.zeros((12, 2)), 3, 3, 1.0, 1.0)
     inner_faces(u,v,u,v,1.0)
     return perf_counter()-start

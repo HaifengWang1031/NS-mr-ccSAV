@@ -1,13 +1,15 @@
 """Shift-reusable MAC Stokes solve by tensor diagonalization and Schur CG."""
+from contextlib import nullcontext
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal
 
 import numpy as np
-from scipy.fft import dct, dst, idct, idst
+from scipy.fft import dct, dst, idct, idst, set_workers
 from scipy.sparse.linalg import LinearOperator, cg
 
-from .grid import Array
+from ._wall_preconditioner import WallPairPreconditioner
+from .grid import Array, MACGrid
 from .kernels import (
     packed_divergence,
     packed_divergence_transpose,
@@ -120,19 +122,22 @@ class TensorStokes:
 
     The velocity Helmholtz blocks are inverted exactly by tensor DST/DCT transforms.
     The pressure Schur complement is applied exactly and solved by preconditioned
-    conjugate gradients on the mean-zero pressure space.  The preconditioner is
-    ``mass * (D D.T)^dagger + viscosity * I``; only the diagonal spectral shifts
-    change when the time step changes.
+    conjugate gradients on the mean-zero pressure space. The optional
+    ``wall_pair`` preconditioner corrects the free-slip approximation for
+    parallel no-slip walls. Passing a grid avoids sparse matrix assembly.
     """
 
     def __init__(
         self,
-        operators: MACOperators,
+        operators: MACOperators | MACGrid,
         tolerance: float = 1e-9,
         krylov_tolerance: float = 1e-12,
         max_iterations: int = 100,
         matrix_free_operators: bool = True,
         reuse_transform_buffers: bool = True,
+        *,
+        preconditioner: Literal["poisson", "wall_pair"] = "poisson",
+        fft_workers: int | None = None,
     ) -> None:
         if (
             tolerance <= 0
@@ -145,14 +150,20 @@ class TensorStokes:
             raise ValueError("matrix_free_operators must be a bool")
         if not isinstance(reuse_transform_buffers, bool):
             raise ValueError("reuse_transform_buffers must be a bool")
+        if preconditioner not in ("poisson", "wall_pair"):
+            raise ValueError("Invalid pressure Schur preconditioner")
+        if fft_workers is not None and (type(fft_workers) is not int or fft_workers < 1):
+            raise ValueError("fft_workers must be a positive integer")
         start = perf_counter()
-        self.ops = operators
+        self.ops = (MACOperators(operators, matrix_free=matrix_free_operators)
+                    if isinstance(operators, MACGrid) else operators)
         self.tolerance = tolerance
         self.krylov_tolerance = krylov_tolerance
         self.max_iterations = max_iterations
         self.matrix_free_operators = matrix_free_operators
         self.reuse_transform_buffers = reuse_transform_buffers
-        grid = operators.grid
+        self._fft_workers = fft_workers
+        grid = self.ops.grid
         self._u_basis = _tensor_basis(
             (grid.ny, grid.nx - 1), (grid.hy, grid.hx), ("dst2", "dst1")
         )
@@ -166,6 +177,8 @@ class TensorStokes:
         self._pressure_positive = self._pressure_basis.eigenvalues > (
             100.0 * np.finfo(float).eps * pressure_scale
         )
+        self._wall = (WallPairPreconditioner(grid, self._pressure_basis.eigenvalues)
+                      if preconditioner == "wall_pair" else None)
         self.setup_seconds = perf_counter() - start
         self.solve_seconds = 0.0
         self.solves = 0
@@ -243,6 +256,10 @@ class TensorStokes:
         return result[:, 0] if vector_input else result
 
     def solve(self, rhs: Array, *, mass: float, viscosity: float) -> StokesResult:
+        with set_workers(self._fft_workers) if self._fft_workers is not None else nullcontext():
+            return self._solve(rhs, mass=mass, viscosity=viscosity)
+
+    def _solve(self, rhs: Array, *, mass: float, viscosity: float) -> StokesResult:
         if (
             not np.isfinite([mass, viscosity]).all()
             or min(mass, viscosity) < 0
@@ -267,6 +284,7 @@ class TensorStokes:
         v_shift = mass + viscosity * self._v_basis.eigenvalues
         inverse_force = self._velocity_inverse(force, u_shift, v_shift)
         pressure_rhs = -self._divergence(inverse_force)
+        del inverse_force
         pressure_rhs -= pressure_rhs.mean(axis=0)
 
         def schur_action(pressure: Array) -> Array:
@@ -292,11 +310,18 @@ class TensorStokes:
             matvec=lambda pressure: schur_action(pressure[:, None])[:, 0],
             dtype=float,
         )
-        preconditioner = LinearOperator(
-            (pressure_size, pressure_size),
-            matvec=lambda pressure: precondition(pressure[:, None])[:, 0],
-            dtype=float,
-        )
+        if self._wall is not None and viscosity > 0:
+            preconditioner = LinearOperator(
+                (pressure_size, pressure_size),
+                matvec=self._wall.for_shift(mass, viscosity),
+                dtype=float,
+            )
+        else:
+            preconditioner = LinearOperator(
+                (pressure_size, pressure_size),
+                matvec=lambda pressure: precondition(pressure[:, None])[:, 0],
+                dtype=float,
+            )
         pressures = np.empty_like(pressure_rhs)
         iterations = []
         for column in range(force.shape[1]):
@@ -329,12 +354,18 @@ class TensorStokes:
         pressure_lift = self._divergence_transpose(pressures)
         velocity_rhs = force + pressure_lift
         velocity = self._velocity_inverse(np.asarray(velocity_rhs), u_shift, v_shift)
-        defect = (
-            mass * velocity
-            + viscosity * (self.ops.K @ velocity)
-            - pressure_lift
-            - force
-        )
+        del velocity_rhs
+        if viscosity == 0:
+            defect = mass * velocity
+        else:
+            defect = self.ops.apply_K(velocity)
+            defect *= viscosity
+            if mass == 1:
+                defect += velocity
+            elif mass != 0:
+                defect += mass * velocity
+        defect -= pressure_lift
+        defect -= force
         residual = float(np.max(np.abs(defect)) / (1 + np.max(np.abs(force))))
         divergence = float(np.max(np.abs(self._divergence(velocity))))
         self.solve_seconds += perf_counter() - start

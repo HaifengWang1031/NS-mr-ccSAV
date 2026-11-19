@@ -112,3 +112,21 @@ def test_reused_transform_buffers_preserve_rhs_and_solution():
     np.testing.assert_allclose(actual.velocity, expected.velocity, atol=2e-11)
     np.testing.assert_allclose(actual.pressure, expected.pressure, atol=2e-11)
     assert reused.last_iterations == baseline.last_iterations
+
+
+def test_wall_pair_reduces_shifted_iterations_without_changing_mac_solution():
+    grid = MACGrid(31, 23, 1.4, .8)
+    sparse = MACOperators(grid)
+    reference = DirectStokes(sparse)
+    baseline = TensorStokes(grid, krylov_tolerance=1e-13, fft_workers=1)
+    wall = TensorStokes(grid, krylov_tolerance=1e-13, preconditioner="wall_pair", fft_workers=2)
+    rhs = np.random.default_rng(38).standard_normal((grid.size, 2))
+    for mass, viscosity in ((1., .001), (1., .01), (1., .01), (0., .1), (1., 0.)):
+        expected = reference.solve(rhs, mass=mass, viscosity=viscosity)
+        baseline.solve(rhs, mass=mass, viscosity=viscosity)
+        actual = wall.solve(rhs, mass=mass, viscosity=viscosity)
+        np.testing.assert_allclose(actual.velocity, expected.velocity, rtol=0, atol=2e-11)
+        np.testing.assert_allclose(actual.pressure, expected.pressure, rtol=0, atol=2e-11)
+        assert np.max(np.abs(sparse.D @ actual.velocity)) < 1e-10
+        if mass == 1. and viscosity > 0:
+            assert sum(wall.last_iterations) < sum(baseline.last_iterations)
