@@ -122,9 +122,10 @@ class TensorStokes:
 
     The velocity Helmholtz blocks are inverted exactly by tensor DST/DCT transforms.
     The pressure Schur complement is applied exactly and solved by preconditioned
-    conjugate gradients on the mean-zero pressure space. The optional
-    ``wall_pair`` preconditioner corrects the free-slip approximation for
-    parallel no-slip walls. Passing a grid avoids sparse matrix assembly.
+    conjugate gradients on the mean-zero pressure space. ``wall_pair`` corrects
+    the free-slip approximation for parallel no-slip walls; ``wall_cross`` also
+    restores perpendicular-wall coupling to first order. Passing a grid avoids
+    sparse matrix assembly.
     """
 
     def __init__(
@@ -136,7 +137,7 @@ class TensorStokes:
         matrix_free_operators: bool = True,
         reuse_transform_buffers: bool = True,
         *,
-        preconditioner: Literal["poisson", "wall_pair"] = "poisson",
+        preconditioner: Literal["poisson", "wall_pair", "wall_cross"] = "poisson",
         fft_workers: int | None = None,
     ) -> None:
         if (
@@ -150,7 +151,7 @@ class TensorStokes:
             raise ValueError("matrix_free_operators must be a bool")
         if not isinstance(reuse_transform_buffers, bool):
             raise ValueError("reuse_transform_buffers must be a bool")
-        if preconditioner not in ("poisson", "wall_pair"):
+        if preconditioner not in ("poisson", "wall_pair", "wall_cross"):
             raise ValueError("Invalid pressure Schur preconditioner")
         if fft_workers is not None and (type(fft_workers) is not int or fft_workers < 1):
             raise ValueError("fft_workers must be a positive integer")
@@ -177,8 +178,11 @@ class TensorStokes:
         self._pressure_positive = self._pressure_basis.eigenvalues > (
             100.0 * np.finfo(float).eps * pressure_scale
         )
-        self._wall = (WallPairPreconditioner(grid, self._pressure_basis.eigenvalues)
-                      if preconditioner == "wall_pair" else None)
+        self._wall = (
+            WallPairPreconditioner(grid, self._pressure_basis.eigenvalues,
+                                   cross=preconditioner == "wall_cross")
+            if preconditioner != "poisson" else None
+        )
         self.setup_seconds = perf_counter() - start
         self.solve_seconds = 0.0
         self.solves = 0

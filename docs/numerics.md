@@ -32,7 +32,7 @@ from solver.mac.tensor_stokes import TensorStokes
 from solver.mac_ns import MACNavierStokes
 
 grid = MACGrid(1024, 1024)
-backend = TensorStokes(grid, preconditioner="wall_pair", fft_workers=4)
+backend = TensorStokes(grid, preconditioner="wall_cross", fft_workers=4)
 model = MACNavierStokes(grid, nu=0.1, backend=backend)
 ```
 
@@ -42,6 +42,18 @@ model = MACNavierStokes(grid, nu=0.1, backend=backend)
 张量后端默认是 `preconditioner="poisson"`，以自由滑移模型的谱对角压力 Schur 逆
 $m(DD^\mathsf{T})^\dagger+\kappa I$（作用于零均值压力）作为预条件。`"wall_pair"` 加入两对平行壁的
 切向无滑移修正，忽略相互垂直的壁之间的耦合；每个壁向模态解一个 $2\times 2$ 系统。
+`"wall_cross"` 在此基础上恢复一阶垂直壁耦合：若 $J$ 为完整壁面矩阵，$J_0$ 为只保留
+两对平行壁的块对角部分，则将 `"wall_pair"` 中的 $J_0^{-1}$ 替换为
+
+$$
+J_0^{-1}-J_0^{-1}(J-J_0)J_0^{-1}.
+$$
+
+一阶项的权重固定为 $\beta=1$。归一化交叉项 $X=J_0^{-1/2}(J-J_0)J_0^{-1/2}$
+的特征值成正负对；由 $I+X$ 正定可知 $I-X$ 也正定，故该修正可用于 CG。
+它不需要额外的全域 FFT，但要缓存一块 $(n_y-1)\times(n_x-1)$ 的双精度顶点谱权重，
+并在每次预条件应用中遍历一次；内存紧张时可用 `"wall_pair"`。
+
 真实 Schur 算子仍用原来的无滑移速度逆，每个右端独立执行 CG。壁面预条件缓存只保留最近
 一组精确的 $(m,\kappa)$，供同移位的阶段复用；移位改变时更新，$\kappa=0$ 时仍用 Poisson 预条件。
 

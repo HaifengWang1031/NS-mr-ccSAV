@@ -41,7 +41,7 @@ def test_tensor_backend_keeps_direct_rejections_steps_and_full_constraints() -> 
                                direct_model.vector(direct.final), rtol=2e-11, atol=2e-11)
 
 
-def test_wall_pair_tensor_mac_preserves_prescribed_sav_trajectory_and_diagnostics(
+def test_wall_cross_tensor_mac_preserves_prescribed_sav_trajectory_and_diagnostics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     grid = MACGrid(14, 11, 1.3, .8)
@@ -64,7 +64,7 @@ def test_wall_pair_tensor_mac_preserves_prescribed_sav_trajectory_and_diagnostic
 
     for matrix in ("K", "D", "G"):
         monkeypatch.setattr(MACOperators, matrix, property(disallow_assembly))
-    optimized = run(TensorStokes(grid, preconditioner="wall_pair", fft_workers=2))
+    optimized = run(TensorStokes(grid, preconditioner="wall_cross", fft_workers=2))
     np.testing.assert_array_equal(optimized.times, direct.times)
     for actual, expected in zip(optimized.snapshots, direct.snapshots, strict=True):
         np.testing.assert_allclose(actual.u, expected.u, rtol=0, atol=2e-11)

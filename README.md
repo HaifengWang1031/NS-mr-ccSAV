@@ -23,7 +23,7 @@ lifting/SAV 功，再检查完整阶段方程。无多项式求根或 Newton 迭
 
 | 空间模型 | 边界与离散 | 已实现的 Stokes 后端 |
 | --- | --- | --- |
-| [MAC](docs/numerics.md) | 矩形无滑移、二阶交错差分 | 稀疏直接；无矩阵 DST/DCT＋压力 Schur-CG（可选平行壁面预条件、多线程 FFT） |
+| [MAC](docs/numerics.md) | 矩形无滑移、二阶交错差分 | 稀疏直接；无矩阵 DST/DCT＋压力 Schur-CG（可选壁面预条件、多线程 FFT） |
 | [Legendre](docs/spectral.md) | 张量积 Dirichlet 组合基、固定 lifting | 稀疏直接；广义特征分解＋压力 Schur-CG |
 | [Fourier–Leray](docs/fourier.md) | 双周期、严格 2/3 去混叠 | FFT 波数空间显式求解 |
 | [Channel MAC](docs/channel.md) | 流向周期、上下无滑移 | 稀疏直接；流向 FFT＋法向带状 LU |
@@ -62,9 +62,9 @@ print(result.final.t, result.diagnostics[-1]['divergence_inf'])
 PY
 ```
 
-大网格 MAC 可显式注入 `TensorStokes(grid, preconditioner="wall_pair", fft_workers=4)`
-作为 `MACNavierStokes(..., backend=...)` 的线性后端，无需组装稀疏矩阵；
-见[配置与适用范围](docs/numerics.md#空间算子与-stokes-求解)。
+大网格 MAC 可显式注入 `TensorStokes(grid, preconditioner="wall_cross", fft_workers=4)`
+作为 `MACNavierStokes(..., backend=...)` 的线性后端，无需组装稀疏矩阵。
+若更看重内存，可选 `wall_pair`；见[配置与适用范围](docs/numerics.md#空间算子与-stokes-求解)。
 
 保存与完整性 interface 见 [run_support](run_support/README.md)。已有完整 MAC 保存记录可
 用公共只读命令分析，不生成新计算：

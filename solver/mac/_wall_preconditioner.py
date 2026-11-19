@@ -1,7 +1,8 @@
-"""Parallel-wall approximation of the inverse no-slip MAC pressure Schur complement."""
+"""Wall corrections to the free-slip MAC pressure Schur inverse."""
 from collections.abc import Callable
 
 import numpy as np
+from numba import njit
 from scipy.fft import dctn, idctn
 
 from .grid import Array, MACGrid
@@ -27,6 +28,29 @@ def _wall_blocks(trace: Array, weight: Array, h: float) -> Array:
     return np.linalg.inv(blocks)
 
 
+@njit(cache=True)
+def _cross_action(
+    weight: Array, cx: Array, cy: Array, u: Array, v: Array,
+) -> tuple[Array, Array]:
+    """Apply both perpendicular-wall blocks in one pass over the vertex modes."""
+    du, dv = np.zeros_like(u), np.empty_like(v)
+    for j in range(weight.shape[0]):
+        vy0, vy1 = v[0, j], v[1, j]
+        y0, y1 = cy[0, j], cy[1, j]
+        a0, a1 = 0., 0.
+        for i in range(weight.shape[1]):
+            x0, x1 = cx[0, i], cx[1, i]
+            w = -weight[j, i]  # The v component of the vertex curl has a minus sign.
+            f = w * (x0 * vy0 + x1 * vy1)
+            du[0, i] += y0 * f
+            du[1, i] += y1 * f
+            t = w * (y0 * u[0, i] + y1 * u[1, i])
+            a0 += x0 * t
+            a1 += x1 * t
+        dv[0, j], dv[1, j] = a0, a1
+    return du, dv
+
+
 class WallPairPreconditioner:
     """Add the no-slip tangential penalty to the free-slip inverse.
 
@@ -34,13 +58,16 @@ class WallPairPreconditioner:
     the vertex curl, the exact inverse correction is viscosity * T.T J⁻¹ T,
     where T = E D.T (D D.T)^dagger and
     J = W⁻¹ + E C [L_vertex (mass/viscosity + L_vertex)]⁻¹ C.T E.T.
-    Drop only the blocks of J coupling perpendicular walls. The two remaining
-    principal blocks are SPD and separate into one 2×2 system per sine mode.
-    The true Schur action and the final no-slip residuals are unchanged.
+    The parallel-wall part J0 separates into one 2×2 system per sine mode.
+    In wall_cross mode, approximate J⁻¹ by J0⁻¹ - J0⁻¹ (J-J0) J0⁻¹.
+    The normalized off-diagonal part X has eigenvalues in ± pairs, and
+    I+X is SPD since J is SPD, so I-X is SPD as well. The Schur action and
+    final no-slip residuals are unchanged in either mode.
     """
 
-    def __init__(self, grid: MACGrid, eigenvalues: Array) -> None:
+    def __init__(self, grid: MACGrid, eigenvalues: Array, *, cross: bool = False) -> None:
         self._grid = grid
+        self._cross = cross
         self._vertex = eigenvalues[1:, 1:]
         self._poisson = np.zeros_like(eigenvalues)
         np.divide(1., eigenvalues, out=self._poisson, where=eigenvalues != 0)
@@ -56,13 +83,16 @@ class WallPairPreconditioner:
         key = mass, viscosity
         if self._shift == key and self._apply is not None:
             return self._apply
+        self._apply = None  # Release the previous shift's weights before allocating new ones.
         vertex = self._vertex
         weight = mass / viscosity + vertex
         np.reciprocal(weight, out=weight)
         weight /= vertex
         grid = self._grid
-        u_inv = _wall_blocks(self._cy, weight, grid.hy)
-        v_inv = _wall_blocks(self._cx, weight.T, grid.hx)
+        cx, cy = self._cx, self._cy
+        u_inv = _wall_blocks(cy, weight, grid.hy)
+        v_inv = _wall_blocks(cx, weight.T, grid.hx)
+        cross_weight = weight if self._cross else None
         poisson = self._poisson
         diagonal = mass * poisson + viscosity
         diagonal[0, 0] = 0
@@ -80,6 +110,10 @@ class WallPairPreconditioner:
             del potential
             zu = np.einsum('iab,bi->ai', u_inv, bu)
             zv = np.einsum('iab,bi->ai', v_inv, bv)
+            if cross_weight is not None:
+                du, dv = _cross_action(cross_weight, cx, cy, zu, zv)
+                zu -= np.einsum('iab,bi->ai', u_inv, du)
+                zv -= np.einsum('iab,bi->ai', v_inv, dv)
             work = np.empty_like(src)
             work[:, 0] = 0
             work[:, 1:] = py.T @ (zu * sx)
