@@ -27,7 +27,8 @@ def wall_traces(fu: Array, fv: Array, sx: Array, sy: Array, weight: Array,
 
 @njit(cache=True)
 def recover_modes(fu: Array, fv: Array, sx: Array, sy: Array, weight: Array,
-                  poisson: Array) -> Array:
+                  poisson: Array, edges: tuple[Array, Array] | None,
+                  py: Array, px: Array, viscosity: float) -> Array:
     """Recover pressure modes and overwrite the owned force buffers with velocity modes."""
     ny, nx = poisson.shape
     cols = fu.shape[2]
@@ -39,6 +40,12 @@ def recover_modes(fu: Array, fv: Array, sx: Array, sy: Array, weight: Array,
             for c in range(cols):
                 u = fu[j, i-1, c] if i else 0.
                 v = fv[j-1, i, c] if j else 0.
+                if edges is not None:
+                    zu, zv = edges
+                    if i:
+                        u -= viscosity*(py[0,j]*zu[0,i-1,c]+py[1,j]*zu[1,i-1,c])
+                    if j:
+                        v -= viscosity*(px[0,i]*zv[0,j-1,c]+px[1,i]*zv[1,j-1,c])
                 pressure[j, i, c] = (-x*u-y*v)*poisson[j, i]
                 if i and j:
                     curl = (y*u-x*v)*weight[j-1, i-1]
