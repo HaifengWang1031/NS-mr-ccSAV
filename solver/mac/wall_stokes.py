@@ -5,7 +5,7 @@ from time import perf_counter
 import numpy as np
 from scipy.sparse.linalg import LinearOperator, cg
 
-from ._wall_kernels import full_residuals, recover_modes, wall_traces
+from ._wall_kernels import full_residuals, recover_modes, recover_modes_parallel, wall_traces
 from ._wall_parity import parity_cross_action
 from ._wall_preconditioner import _cross_action, _curl_edges, _pressure_edges, _wall_matrix
 from .grid import Array, MACGrid
@@ -22,11 +22,13 @@ class WallReducedStokes(TensorStokes):
 
     def __init__(self, grid: MACGrid, *, tolerance: float = 1e-9,
                  parity: bool = False,
+                 parallel_recovery: bool = False,
                  krylov_tolerance: float = 1e-12, max_iterations: int = 100,
                  fft_workers: int | None = None) -> None:
         start = perf_counter()
         super().__init__(grid, tolerance=tolerance, krylov_tolerance=krylov_tolerance,
                          max_iterations=max_iterations, fft_workers=fft_workers)
+        self._recover_modes = recover_modes_parallel if parallel_recovery else recover_modes
         nx, ny = grid.nx, grid.ny
         self._u_basis = _tensor_basis((ny, nx-1), (grid.hy, grid.hx), ('dct2', 'dst1'))
         self._v_basis = _tensor_basis((ny-1, nx), (grid.hy, grid.hx), ('dst1', 'dct2'))
@@ -122,7 +124,7 @@ class WallReducedStokes(TensorStokes):
         fv = _transform(force[g.nu:].reshape(ny-1, nx, cols), self._v_basis, False, True)
         iterations = self._correct_forces(fu, fv, viscosity)
 
-        pressure_modes = recover_modes(fu, fv, self._sx, self._sy, self._weight, self._poisson)
+        pressure_modes = self._recover_modes(fu, fv, self._sx, self._sy, self._weight, self._poisson)
         u = _transform(fu, self._u_basis, True, True).reshape(g.nu, cols)
         v = _transform(fv, self._v_basis, True, True).reshape(g.nv, cols)
         velocity = np.concatenate((u, v))

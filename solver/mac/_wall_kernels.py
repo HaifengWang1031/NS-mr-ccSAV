@@ -1,6 +1,6 @@
 """Fused full-grid passes for the wall-reduced MAC Stokes solver."""
 import numpy as np
-from numba import njit
+from numba import get_num_threads, njit, prange, set_num_threads
 
 from .grid import Array
 
@@ -25,14 +25,14 @@ def wall_traces(fu: Array, fv: Array, sx: Array, sy: Array, weight: Array,
     return u, v
 
 
-@njit(cache=True)
-def recover_modes(fu: Array, fv: Array, sx: Array, sy: Array, weight: Array,
+def _recover_modes(fu: Array, fv: Array, sx: Array, sy: Array, weight: Array,
                   poisson: Array) -> Array:
     """Recover pressure modes and overwrite the owned force buffers with velocity modes."""
     ny, nx = poisson.shape
     cols = fu.shape[2]
     pressure = np.empty((ny, nx, cols))
-    for j in range(ny):
+    # Row j owns fu[j], fv[j-1], and pressure[j].
+    for j in prange(ny):  # type: ignore[attr-defined]
         y = sy[j-1, 0, 0] if j else 0.
         for i in range(nx):
             x = sx[0, i-1, 0] if i else 0.
@@ -50,6 +50,24 @@ def recover_modes(fu: Array, fv: Array, sx: Array, sy: Array, weight: Array,
                     if j:
                         fv[j-1, i, c] = 0.
     return pressure
+
+
+recover_modes = njit(cache=True)(_recover_modes)
+_recover_parallel = njit(parallel=True)(_recover_modes)
+
+
+def recover_modes_parallel(fu: Array, fv: Array, sx: Array, sy: Array,
+                           weight: Array, poisson: Array) -> Array:
+    prior = get_num_threads()
+    if prior == 1:
+        return recover_modes(fu, fv, sx, sy, weight, poisson)
+    if prior > 4:
+        set_num_threads(4)
+    try:
+        return _recover_parallel(fu, fv, sx, sy, weight, poisson)
+    finally:
+        if prior > 4:
+            set_num_threads(prior)
 
 
 @njit(cache=True)

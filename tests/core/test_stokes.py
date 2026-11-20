@@ -137,12 +137,14 @@ def test_wall_preconditioners_reduce_shifted_iterations_without_changing_mac_sol
             assert sum(cross.last_iterations) < sum(wall.last_iterations)
 
 
-@pytest.mark.parametrize('parity', [False, True])
-def test_wall_reduced_matches_direct_across_rectangular_shift_changes(parity: bool) -> None:
+@pytest.mark.parametrize(('parity', 'parallel_recovery'), [(False, False), (True, False), (True, True)])
+def test_wall_reduced_matches_direct_across_rectangular_shift_changes(
+    parity: bool, parallel_recovery: bool,
+) -> None:
     grid = MACGrid(13, 9, 1.4, .8)
     ops = MACOperators(grid)
     direct = DirectStokes(ops)
-    wall = WallReducedStokes(grid, fft_workers=2, parity=parity)
+    wall = WallReducedStokes(grid, fft_workers=2, parity=parity, parallel_recovery=parallel_recovery)
     source = np.random.default_rng(41).standard_normal((grid.size, 3))
     rhs = source[:, ::2]
     original = rhs.copy()
