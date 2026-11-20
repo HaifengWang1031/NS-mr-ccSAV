@@ -40,8 +40,8 @@ lifting/SAV 功，再检查完整阶段方程。无多项式求根或 Newton 迭
 
 ## 环境与首个计算
 
-Python 3.12，依赖由 `uv.lock` 固定。新环境可以使用 `uv sync --locked`；已有环境可直接
-使用其 Python，不必重装。下面只构造公共 module，进行两个零解小步，不依赖研究包、
+Python 3.12，依赖由 `uv.lock` 固定。使用 `uv sync --locked` 更新环境；FFT、DCT 和
+DST 统一由必需依赖 pyFFTW 执行。下面只构造公共 module，进行两个零解小步，不依赖研究包、
 不写正式 runs/reports，也不是精度或长期稳定性的验证。
 
 ```sh

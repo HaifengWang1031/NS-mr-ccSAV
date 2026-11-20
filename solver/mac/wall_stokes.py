@@ -10,7 +10,7 @@ from ._wall_parity import parity_cross_action
 from ._wall_preconditioner import _cross_action, _curl_edges, _pressure_edges, _wall_matrix
 from .grid import Array, MACGrid
 from .stokes import StokesResult
-from .tensor_stokes import TensorStokes, _tensor_basis, _transform
+from .tensor_stokes import TensorStokes, _tensor_basis
 
 
 class WallReducedStokes(TensorStokes):
@@ -24,7 +24,7 @@ class WallReducedStokes(TensorStokes):
                  parity: bool = False,
                  parallel_recovery: bool = False,
                  krylov_tolerance: float = 1e-12, max_iterations: int = 100,
-                 fft_workers: int | None = None) -> None:
+                 fft_workers: int = 1) -> None:
         start = perf_counter()
         super().__init__(grid, tolerance=tolerance, krylov_tolerance=krylov_tolerance,
                          max_iterations=max_iterations, fft_workers=fft_workers)
@@ -108,7 +108,7 @@ class WallReducedStokes(TensorStokes):
             iterations.append(count)
         return tuple(iterations)
 
-    def _solve(self, rhs: Array, *, mass: float, viscosity: float) -> StokesResult:
+    def solve(self, rhs: Array, *, mass: float, viscosity: float) -> StokesResult:
         if not np.isfinite([mass, viscosity]).all() or min(mass, viscosity) < 0 or mass+viscosity <= 0:
             raise ValueError('Require mass,viscosity >= 0 and nonzero total')
         g = self.ops.grid
@@ -120,15 +120,16 @@ class WallReducedStokes(TensorStokes):
         force = np.asarray(rhs, dtype=float).reshape(g.size, -1)
         cols = force.shape[1]
         self._prepare_shift(mass, viscosity)
-        fu = _transform(force[:g.nu].reshape(ny, nx-1, cols), self._u_basis, False, True)
-        fv = _transform(force[g.nu:].reshape(ny-1, nx, cols), self._v_basis, False, True)
+        transform = self._transforms.transform
+        fu = transform(force[:g.nu].reshape(ny, nx-1, cols), self._u_basis.axes, inverse=False, overwrite=False)
+        fv = transform(force[g.nu:].reshape(ny-1, nx, cols), self._v_basis.axes, inverse=False, overwrite=False)
         iterations = self._correct_forces(fu, fv, viscosity)
 
         pressure_modes = self._recover_modes(fu, fv, self._sx, self._sy, self._weight, self._poisson)
-        u = _transform(fu, self._u_basis, True, True).reshape(g.nu, cols)
-        v = _transform(fv, self._v_basis, True, True).reshape(g.nv, cols)
+        u = transform(fu, self._u_basis.axes, inverse=True, overwrite=True).reshape(g.nu, cols)
+        v = transform(fv, self._v_basis.axes, inverse=True, overwrite=True).reshape(g.nv, cols)
         velocity = np.concatenate((u, v))
-        pressure = _transform(pressure_modes, self._pressure_basis, True, True)
+        pressure = transform(pressure_modes, self._pressure_basis.axes, inverse=True, overwrite=True)
 
         residual, divergence, vmax, finite = full_residuals(
             velocity, pressure, force, g.hx, g.hy, mass, viscosity,

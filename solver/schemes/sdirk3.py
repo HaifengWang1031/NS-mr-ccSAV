@@ -3,7 +3,7 @@ from typing import Any
 import numpy as np
 from ..core import Trial
 from ..model import Model, stage_divergences
-from ..momentum import stage_momentum
+from ..momentum import Momentum, stage_momentum
 
 D = np.array([[1/4, 0, 0, 0], [3/10, 1/4, 0, 0],
               [-31/220, 1/11, 1/4, 0], [31/198, 5/132, -4/9, 1/4]])
@@ -19,12 +19,13 @@ def embedded_velocity(model: Model, velocities: list[Any]) -> Any:
                          (50/33, velocities[2]), (1/9, velocities[3]))
 
 
-def known_terms(model: Model, nonlinear: list[tuple[Any, float]], forces: list[Any], i: int
-                ) -> tuple[Any, Any, float]:
+def known_terms(momentum: Momentum, nonlinear: list[tuple[Any, float]], forces: list[Any],
+                i: int, dt: float) -> tuple[Any, tuple[float, Any], float]:
     """Incremental explicit force/convection and lifting pairing for stage i (0-based)."""
-    convection = model.combine(*[(DHAT[i, j], nonlinear[j][0]) for j in range(i+1)])
-    lifting_work = float(sum(DHAT[i, j]*nonlinear[j][1] for j in range(i+1)))
-    force = model.combine(*[(DHAT[i, j], forces[j]) for j in range(i+1)])
+    weights = DHAT[i, :i+1]
+    convection = momentum.model.combine(*[(weight, load) for weight, (load, _) in zip(weights, nonlinear)])
+    lifting_work = float(sum(weight*work for weight, (_, work) in zip(weights, nonlinear)))
+    force = momentum.force_term(weights, forces[:i+1], dt)
     return convection, force, lifting_work
 
 
@@ -40,8 +41,8 @@ class SDIRK3:
         nonlinear = [momentum.nonlinear_with_lifting(velocities[0])]
         forces = [momentum.force(state.t+C[j]*dt) for j in range(4)]
         for i in range(4):
-            convection, force, _ = known_terms(model, nonlinear, forces, i)
-            rhs = model.combine((1., momentum.mass(velocities[-1])), (dt, force), (-dt, convection),
+            convection, force, _ = known_terms(momentum, nonlinear, forces, i, dt)
+            rhs = model.combine((1., momentum.mass(velocities[-1])), force, (-dt, convection),
                                 *[(-model.nu*dt*D[i,j], linear[j])
                                   for j in range(i)])
             solved = momentum.solve(rhs, mass=1., viscosity=model.nu*dt*D[i,i])

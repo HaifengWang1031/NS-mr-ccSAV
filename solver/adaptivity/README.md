@@ -74,16 +74,33 @@ and is capped at 0.8; rejected trials never update accepted PI histories or the
 committed SAV scalar. Repeated failure returns the accepted prefix with
 `status='failed'`.
 
-The last step is clipped to `initial.t + T - current.t`. This terminal alignment
-step may be shorter than `min_step`, including a roundoff-sized remainder, and
-still undergoes the usual stage and error checks. After acceptance, its state,
-time record, endpoint snapshot and callbacks use exactly `initial.t + T`.
+An optional `cfl_control=(limit, rate_from_diagnostics)` checks
+`C = h * max(rate_old, rate_trial)` after an error-eligible trial and before
+acceptance. `C > limit` logs `cfl_exceeded` and restarts at the same accepted
+node; the retry factor is at most `safety * limit / C` and 0.8. The next
+ordinary proposal is also bounded by `safety * limit / rate_accepted` when
+the rate is positive. A CFL-rejected trial cannot enter snapshots or
+continuation history. This does not check CFL at the internal stages.
+
+`reuse_accepted_vector=True` selects the packed `step_from_vector` and
+`diagnostics_from_vector` hooks and reuses the exact accepted vector across
+trials. The scheme and observers must treat accepted state and vector as
+read-only. Rejection leaves the cache unchanged; resume rebuilds it from the
+saved physical state. By default the driver calls `step` and `diagnostics`.
+
+The last step is clipped to `endpoint - current.t`. Set the endpoint with
+duration `T` (`initial.t + T`), or pass `T=None, end_time=...` to retain the
+same absolute endpoint across invocations. The terminal step may be shorter
+than `min_step` but still undergoes the usual checks; state, time record,
+endpoint snapshot and callbacks use that exact endpoint.
 
 `strict_snapshots=False` maps requests to nearest accepted nodes, taking the earlier
 node on an exact tie. With `strict_snapshots=True`, steps align to increasing output
 requests; near an internal output boundary the driver may partition the remaining
 interval into two or four steps. Internal output alignment does not permit ordinary
 steps below `min_step`.
+On pause, only requests up to the last accepted time are emitted. Pass later
+requests to the resumed invocation.
 
 Explicit `min_step_policy='force'` clamps ordinary proposals to `min_step` and
 permits a finite over-tolerance trial exactly at that floor to be accepted. Stage
@@ -108,8 +125,8 @@ result = integrate_adaptive(
 `result.attempts` records physical start time, trial step, normalized error,
 previous accepted error, chosen factor, controller type, acceptance and rejection
 reason for every trial. `result.times`, diagnostics,
-stages and snapshots contain accepted states only. `T` is elapsed duration;
-snapshot times are absolute. `integrate_adaptive` itself returns an in-memory result;
+stages and snapshots contain accepted states only. Snapshot times are absolute.
+`integrate_adaptive` itself returns an in-memory result;
 experiment runners write manifests, HDF5 and accepted/rejected attempts through the
 shared record layer. Saved workflows exist for MAC adaptive studies, periodic,
 Channel, FEM, cylinder and Hele–Shaw; Legendre uses the same API in dedicated studies.
@@ -126,6 +143,10 @@ their requested states; production streaming therefore passes no snapshot list.
 `on_accept(state)` and then `on_advance(result)` observe an accepted node only
 after its next-step proposal and continuation have been committed. Observer errors
 stop with a failed prefix; they never authorize accepting a numerically rejected trial.
+For normal pause, `pause_requested()` is evaluated after the accepted-node
+observers, on natural-node runs only. A true return produces `status='paused'`
+before the next trial, with the committed continuation. The terminal node still
+returns `complete`; observer exceptions still return `failed`.
 An `on_accept` or `on_advance` failure therefore returns matching state, PI history,
 next step and cumulative counters. Resume at that same node with unchanged controls.
 A pre-commit `on_attempt` failure leaves the last accepted snapshot unchanged;

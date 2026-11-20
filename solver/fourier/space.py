@@ -8,11 +8,27 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+from numba import njit
 from numpy.typing import NDArray
-from scipy.fft import irfft2, rfft2
+
+from ._fftw import FFTWTransforms
 
 RealArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
+
+
+@njit(cache=True)
+def _velocity_band_status(array: ComplexArray, mask: NDArray[np.bool_]) -> int:
+    outside_band = False
+    for c in range(array.shape[0]):
+        for j in range(array.shape[1]):
+            for i in range(array.shape[2]):
+                z = array[c, j, i]
+                if not (np.isfinite(z.real) and np.isfinite(z.imag)):
+                    return 1
+                if not mask[j, i] and z != 0.:
+                    outside_band = True
+    return 2 if outside_band else 0
 
 
 @dataclass(frozen=True)
@@ -21,6 +37,8 @@ class FourierSpace:
     ny: int
     lx: float = 2*np.pi
     ly: float = 2*np.pi
+    fft_workers: int = field(default=1, kw_only=True)
+    _fftw: FFTWTransforms = field(init=False, repr=False, compare=False)
     x: RealArray = field(init=False, repr=False)
     y: RealArray = field(init=False, repr=False)
     kx: RealArray = field(init=False, repr=False)
@@ -35,6 +53,9 @@ class FourierSpace:
             raise ValueError('Fourier grid dimensions must be integers >= 4')
         if not np.isfinite([self.lx, self.ly]).all() or min(self.lx, self.ly) <= 0:
             raise ValueError('Domain lengths must be finite and positive')
+        if type(self.fft_workers) is not int or self.fft_workers < 1:
+            raise ValueError('fft_workers must be a positive integer')
+        object.__setattr__(self, '_fftw', FFTWTransforms(self.shape, self.fft_workers))
         x, y = np.meshgrid(np.arange(self.nx)*self.lx/self.nx,
                            np.arange(self.ny)*self.ly/self.ny)
         mx = np.arange(self.nx//2+1, dtype=float)[None, :]
@@ -78,17 +99,26 @@ class FourierSpace:
                 'retained_half_modes': int(np.count_nonzero(self.mask))}
 
     def to_spectral(self, values: RealArray, *, filter: bool = True) -> ComplexArray:
+        transformed = self._forward(values, normalize=True)
+        if filter:
+            transformed *= self.mask
+        return transformed
+
+    def _forward(self, values: RealArray, *, normalize: bool) -> ComplexArray:
+        """Validate samples; private callers may fuse the forward normalization."""
         array = np.asarray(values)
         if array.shape[-2:] != self.shape or np.iscomplexobj(array) or not np.isfinite(array).all():
             raise ValueError('Expected finite real periodic samples ending in (ny,nx)')
-        transformed: ComplexArray = rfft2(array, axes=(-2, -1), norm='forward', workers=1)
-        return transformed*self.mask if filter else transformed
+        return self._fftw.transform(array, inverse=False, normalize_forward=normalize)
 
     def to_physical(self, coefficients: ComplexArray) -> RealArray:
         array = np.asarray(coefficients)
+        return self._to_physical(array, overwrite=False)
+
+    def _to_physical(self, array: ComplexArray, *, overwrite: bool) -> RealArray:
         if array.shape[-2:] != self.spectral_shape or not np.isfinite(array).all():
             raise ValueError('Invalid Fourier coefficients')
-        return irfft2(array, s=self.shape, axes=(-2, -1), norm='forward', workers=1)
+        return self._fftw.transform(array, inverse=True, overwrite=overwrite)
 
     def velocity(self, u: RealArray, v: RealArray, *, project: bool = True) -> ComplexArray:
         result = self.to_spectral(np.stack([u, v]))
@@ -97,16 +127,23 @@ class FourierSpace:
     def check_velocity(self, coefficients: ComplexArray) -> ComplexArray:
         """Validate the retained real-field representation, without silently truncating."""
         array = np.asarray(coefficients, dtype=complex)
-        if array.shape != (2, *self.spectral_shape) or not np.isfinite(array).all():
+        if array.shape != (2, *self.spectral_shape):
             raise ValueError('Expected finite spectral velocity of shape (2,ny,nx//2+1)')
-        if np.any(array[..., ~self.mask] != 0):
+        status = _velocity_band_status(array, self.mask)
+        if status == 1:
+            raise ValueError('Expected finite spectral velocity of shape (2,ny,nx//2+1)')
+        if status == 2:
             raise ValueError('Velocity/load contains modes outside the strict 2/3 band')
+        self._check_real_velocity(array)
+        return array
+
+    def _check_real_velocity(self, array: ComplexArray) -> None:
         # On kx=0 the y coefficients must pair with their complex conjugates.
         mirror = (-np.arange(self.ny)) % self.ny
         discrepancy = array[:, :, 0]-np.conj(array[:, mirror, 0])
-        if np.max(np.abs(discrepancy)) > 1e-12*(1+np.max(np.abs(array))):
+        error = np.max(np.abs(discrepancy))
+        if error > 1e-12 and error > 1e-12*(1+np.max(np.abs(array))):
             raise ValueError('Coefficients do not represent a real periodic velocity')
-        return array
 
     def project(self, velocity: ComplexArray) -> ComplexArray:
         dot = self.kx*velocity[..., 0, :, :]+self.ky*velocity[..., 1, :, :]

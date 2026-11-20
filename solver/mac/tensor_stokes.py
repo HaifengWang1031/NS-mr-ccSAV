@@ -1,13 +1,12 @@
 """Shift-reusable MAC Stokes solve by tensor diagonalization and Schur CG."""
-from contextlib import nullcontext
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal
 
 import numpy as np
-from scipy.fft import dct, dst, idct, idst, set_workers
 from scipy.sparse.linalg import LinearOperator, cg
 
+from ._transforms import TensorAxes, TensorTransform, TensorTransforms
 from ._wall_preconditioner import WallPairPreconditioner
 from .grid import Array, MACGrid
 from .kernels import (
@@ -22,15 +21,11 @@ from .stokes import StokesResult
 
 @dataclass(frozen=True)
 class _TensorBasis:
-    transform_y: "_Transform"
-    transform_x: "_Transform"
+    axes: TensorAxes
     eigenvalues: Array
 
 
-_Transform = Literal["dct2", "dst1", "dst2"]
-
-
-def _eigenvalues_1d(n: int, spacing: float, transform: _Transform) -> Array:
+def _eigenvalues_1d(n: int, spacing: float, transform: TensorTransform) -> Array:
     if transform == "dct2":
         angles = np.pi * np.arange(n) / n
     elif transform == "dst1":
@@ -43,7 +38,7 @@ def _eigenvalues_1d(n: int, spacing: float, transform: _Transform) -> Array:
 def _tensor_basis(
     shape: tuple[int, int],
     spacings: tuple[float, float],
-    transforms: tuple[_Transform, _Transform],
+    transforms: TensorAxes,
 ) -> _TensorBasis:
     ny, nx = shape
     hy, hx = spacings
@@ -51,66 +46,9 @@ def _tensor_basis(
     eigenvalues_y = _eigenvalues_1d(ny, hy, transform_y)
     eigenvalues_x = _eigenvalues_1d(nx, hx, transform_x)
     return _TensorBasis(
-        transform_y,
-        transform_x,
+        transforms,
         eigenvalues_y[:, None] + eigenvalues_x[None, :],
     )
-
-
-def _transform_axis(
-    values: Array,
-    transform: _Transform,
-    axis: int,
-    inverse: bool,
-    overwrite_input: bool,
-) -> Array:
-    if transform == "dct2":
-        function = idct if inverse else dct
-        return function(
-            values,
-            type=2,
-            axis=axis,
-            norm="ortho",
-            overwrite_x=overwrite_input,
-        )
-    function = idst if inverse else dst
-    transform_type = 1 if transform == "dst1" else 2
-    return function(
-        values,
-        type=transform_type,
-        axis=axis,
-        norm="ortho",
-        overwrite_x=overwrite_input,
-    )
-
-
-def _transform(
-    values: Array, basis: _TensorBasis, inverse: bool, reuse_buffers: bool
-) -> Array:
-    transformed = _transform_axis(
-        values,
-        basis.transform_y,
-        0,
-        inverse,
-        overwrite_input=reuse_buffers and inverse,
-    )
-    return _transform_axis(
-        transformed,
-        basis.transform_x,
-        1,
-        inverse,
-        overwrite_input=reuse_buffers,
-    )
-
-
-def _apply_inverse(
-    values: Array, basis: _TensorBasis, shift: Array, reuse_buffers: bool
-) -> Array:
-    transformed = _transform(
-        values, basis, inverse=False, reuse_buffers=reuse_buffers
-    )
-    transformed /= shift[:, :, None]
-    return _transform(transformed, basis, inverse=True, reuse_buffers=reuse_buffers)
 
 
 def _column_means(values: Array) -> Array:
@@ -138,7 +76,7 @@ class TensorStokes:
         reuse_transform_buffers: bool = True,
         *,
         preconditioner: Literal["poisson", "wall_pair", "wall_cross"] = "poisson",
-        fft_workers: int | None = None,
+        fft_workers: int = 1,
     ) -> None:
         if (
             tolerance <= 0
@@ -153,7 +91,7 @@ class TensorStokes:
             raise ValueError("reuse_transform_buffers must be a bool")
         if preconditioner not in ("poisson", "wall_pair", "wall_cross"):
             raise ValueError("Invalid pressure Schur preconditioner")
-        if fft_workers is not None and (type(fft_workers) is not int or fft_workers < 1):
+        if type(fft_workers) is not int or fft_workers < 1:
             raise ValueError("fft_workers must be a positive integer")
         start = perf_counter()
         self.ops = (MACOperators(operators, matrix_free=matrix_free_operators)
@@ -163,7 +101,7 @@ class TensorStokes:
         self.max_iterations = max_iterations
         self.matrix_free_operators = matrix_free_operators
         self.reuse_transform_buffers = reuse_transform_buffers
-        self._fft_workers = fft_workers
+        self._transforms = TensorTransforms(fft_workers)
         grid = self.ops.grid
         self._u_basis = _tensor_basis(
             (grid.ny, grid.nx - 1), (grid.hy, grid.hx), ("dst2", "dst1")
@@ -180,6 +118,7 @@ class TensorStokes:
         )
         self._wall = (
             WallPairPreconditioner(grid, self._pressure_basis.eigenvalues,
+                                   self._transforms,
                                    cross=preconditioner == "wall_cross")
             if preconditioner != "poisson" else None
         )
@@ -214,6 +153,12 @@ class TensorStokes:
             pressure, grid.nx, grid.ny, grid.hx, grid.hy
         )
 
+    def _apply_inverse(self, values: Array, basis: _TensorBasis, shift: Array) -> Array:
+        transformed = self._transforms.transform(values, basis.axes, inverse=False, overwrite=False)
+        transformed /= shift[:, :, None]
+        return self._transforms.transform(transformed, basis.axes, inverse=True,
+                                          overwrite=self.reuse_transform_buffers)
+
     def _velocity_inverse(
         self, values: Array, u_shift: Array, v_shift: Array
     ) -> Array:
@@ -221,12 +166,8 @@ class TensorStokes:
         columns = values.shape[1]
         u_values = values[: grid.nu].reshape(grid.ny, grid.nx - 1, columns)
         v_values = values[grid.nu :].reshape(grid.ny - 1, grid.nx, columns)
-        u_solution = _apply_inverse(
-            u_values, self._u_basis, u_shift, self.reuse_transform_buffers
-        )
-        v_solution = _apply_inverse(
-            v_values, self._v_basis, v_shift, self.reuse_transform_buffers
-        )
+        u_solution = self._apply_inverse(u_values, self._u_basis, u_shift)
+        v_solution = self._apply_inverse(v_values, self._v_basis, v_shift)
         return np.vstack(
             [u_solution.reshape(grid.nu, columns), v_solution.reshape(grid.nv, columns)]
         )
@@ -237,33 +178,21 @@ class TensorStokes:
         columns = np.asarray(values, dtype=float).reshape(grid.np, -1)
         columns = columns - _column_means(columns)
         pressure = columns.reshape(grid.ny, grid.nx, -1)
-        transformed = _transform(
-            pressure,
-            self._pressure_basis,
-            inverse=False,
-            reuse_buffers=self.reuse_transform_buffers,
-        )
+        transformed = self._transforms.transform(pressure, self._pressure_basis.axes,
+                                                 inverse=False, overwrite=self.reuse_transform_buffers)
         transformed = np.divide(
             transformed,
             self._pressure_basis.eigenvalues[:, :, None],
             out=np.zeros_like(transformed),
             where=self._pressure_positive[:, :, None],
         )
-        solution = _transform(
-            transformed,
-            self._pressure_basis,
-            inverse=True,
-            reuse_buffers=self.reuse_transform_buffers,
-        )
+        solution = self._transforms.transform(transformed, self._pressure_basis.axes,
+                                              inverse=True, overwrite=self.reuse_transform_buffers)
         result = solution.reshape(grid.np, -1)
         result -= _column_means(result)
         return result[:, 0] if vector_input else result
 
     def solve(self, rhs: Array, *, mass: float, viscosity: float) -> StokesResult:
-        with set_workers(self._fft_workers) if self._fft_workers is not None else nullcontext():
-            return self._solve(rhs, mass=mass, viscosity=viscosity)
-
-    def _solve(self, rhs: Array, *, mass: float, viscosity: float) -> StokesResult:
         if (
             not np.isfinite([mass, viscosity]).all()
             or min(mass, viscosity) < 0

@@ -27,6 +27,10 @@ class Momentum:
     def force(self, t: float) -> Any:
         return self.model.force(t)
 
+    def force_term(self, weights: np.ndarray, forces: list[Any], dt: float) -> tuple[float, Any]:
+        """Return one (coefficient, load) term for the stage RHS combination."""
+        return dt, self.model.combine(*zip(weights, forces))
+
     def nonlinear(self, velocity: Any) -> Any:
         return self.model.nonlinear(velocity)
 
@@ -36,6 +40,10 @@ class Momentum:
     def pair(self, load: Any, velocity: Any) -> float:
         return self.model.inner(load, velocity)
 
+    def pair_responses(self, load: Any, first: Any, second: Any) -> tuple[float, float]:
+        """Pair the same load with the two independent Stokes responses."""
+        return self.pair(load, first), self.pair(load, second)
+
     def cauchy_scale(self, load: Any, velocity: Any) -> float:
         return float(np.sqrt(self.model.inner(load, load)*self.model.inner(velocity, velocity)))
 
@@ -44,6 +52,15 @@ class Momentum:
 
     def solve_columns(self, columns: Sequence[Any], *, mass: float, viscosity: float) -> list[SolveResult]:
         return self.model.solve_columns(columns, mass=mass, viscosity=viscosity)
+
+    def stage_linear_residual(self, velocity: Any, pressure: Any, rhs: Any, convection: Any,
+                              *, shift: float, dt: float, response: float,
+                              keep_linear: bool) -> tuple[Any, float]:
+        """Check the combined stage equation and retain its linear load if needed later."""
+        linear = self.linear(velocity)
+        defect = self.model.combine((1., self.mass(velocity)), (shift, linear),
+                                    (dt, self.gradient(pressure)), (-1., rhs), (response, convection))
+        return linear if keep_linear else None, self.residual(defect, rhs, convection, abs(response))
 
     def residual(self, defect: Any, rhs: Any, convection: Any = None, factor: float = 0.) -> float:
         denominator = 1+self.model.max_abs(rhs)

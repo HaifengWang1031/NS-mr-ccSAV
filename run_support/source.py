@@ -98,9 +98,12 @@ def legacy_source_files(root: Path = PROJECT) -> tuple[Path, ...]:
 
 
 def _environment() -> dict[str, Any]:
+    import pyfftw
+
     return {'python': sys.version, 'platform': platform.platform(),
             'packages': {name: importlib.metadata.version(name) for name in
-                         ('numpy', 'scipy', 'numba', 'h5py', 'sympy', 'matplotlib')},
+                         ('numpy', 'scipy', 'numba', 'h5py', 'sympy', 'matplotlib', 'pyfftw')},
+            'fftw_version': pyfftw.fftw_version,
             'threads': {key: os.environ.get(key) for key in (
                 'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
                 'VECLIB_MAXIMUM_THREADS', 'NUMEXPR_NUM_THREADS', 'NUMBA_NUM_THREADS')}}

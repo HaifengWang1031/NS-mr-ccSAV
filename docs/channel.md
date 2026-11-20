@@ -54,7 +54,7 @@ is the periodic reduced pressure, excluding the background `-F*x`.
 
 `ChannelModel(grid,nu,backend='fft')` selects `FFTStokes`; `backend='direct'` or
 the default selects the sparse reference backend. A custom `StokesBackend` can
-still be injected. The FFT solver uses orthonormal rFFT in x only, retaining ALL
+still be injected. The FFT solver uses single-worker pyFFTW orthonormal rFFT in x only, retaining ALL
 MAC modes, including the even-grid Nyquist mode. The x divergence symbol is
 `d=(exp(i*theta)-1)/hx`, gradient is `-conj(d)`, and negative-Laplacian eigenvalue
 is `4*sin(theta/2)^2/hx²`. Using `i*k` or dropping a 2/3 band would change the

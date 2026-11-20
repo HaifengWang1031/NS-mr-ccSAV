@@ -8,24 +8,55 @@ from solver.schemes.registry import make_scheme
 
 
 @pytest.mark.parametrize('scheme', ['sdirk3', 'sdirk3_mrsav'])
-def test_forced_hyperdiffusive_shear_exact_solution(scheme):
+@pytest.mark.parametrize('time_dependent', [False, True], ids=['constant', 'ramp'])
+def test_forced_hyperdiffusive_shear_exact_solution(scheme, time_dependent):
     s = FourierSpace(18, 18)
     zero = np.zeros(s.shape)
     fields = np.array([[np.sin(2*s.y), zero], [np.cos(3*s.y), zero]])
     force = s.to_spectral(fields)
-    model = ForcedFourierMHD(s, .01, .3, force=lambda t: force)
+    model = ForcedFourierMHD(s, .01, .3, force=(lambda t: (1+t)*force) if time_dependent else force)
     initial = model.state(0., np.zeros_like(force))
     result = integrate(model, make_scheme(scheme), initial, [.005]*40)
     assert result.status == 'complete', result.error
     rates = np.array([.01*2**4+.3/2**4, .01*3**4+.3/3**4])
-    expected = ((1-np.exp(-rates*.2))/rates)[:, None, None, None]*fields
+    amplitude = -np.expm1(-rates*.2)/rates
+    if time_dependent:
+        amplitude += (.2-amplitude)/rates
+    expected = amplitude[:, None, None, None]*fields
     np.testing.assert_allclose(s.to_physical(model.vector(result.final)), expected, atol=2e-11)
     d = model.diagnostics(result.final)
     assert d['dissipation_E_small'] > 0 and d['dissipation_E_large'] > 0
     assert d['power_u'] > 0 and d['power_B'] > 0
     assert abs(result.final.r) < 1e-14
-    np.testing.assert_allclose(d['dissipation'], np.sum(.5*rates*((1-np.exp(-rates*.2))/rates)**2), atol=1e-12)
-    np.testing.assert_allclose(d['potential_squared'], .25*((1-np.exp(-rates[1]*.2))/rates[1])**2/9)
+    np.testing.assert_allclose(d['dissipation'], np.sum(.5*rates*amplitude**2), atol=1e-12)
+    np.testing.assert_allclose(d['potential_squared'], .25*amplitude[1]**2/9)
+
+
+def test_linear_drag_damps_mean_and_forced_shears_with_matching_energy_budget():
+    s = FourierSpace(18, 18)
+    zero = np.zeros(s.shape)
+    modes = np.array([[np.sin(2*s.y), zero], [np.cos(3*s.y), zero]])
+    mean = np.broadcast_to(np.array([[.5, 0.], [-.25, 0.]])[..., None, None], modes.shape)
+    force = s.to_spectral(modes)
+    model = ForcedFourierMHD(s, .01, 0., drag=.1, force=lambda t: force)
+    result = integrate(model, make_scheme('sdirk3'), model.state(0., s.to_spectral(mean)), [.00125]*160)
+    assert result.status == 'complete', result.error
+    rates = np.array([.26, .91])  # μ + νk⁴ at k=2 and 3.
+    amplitude = -np.expm1(-rates*.2)/rates
+    expected = mean*np.exp(-.1*.2)+amplitude[:, None, None, None]*modes
+    z = model.vector(result.final)
+    np.testing.assert_allclose(s.to_physical(z), expected, atol=2e-11, rtol=0)
+
+    d = result.diagnostics[-1]
+    drag_loss = .1*np.mean(np.sum(expected**2, axis=(0, 1)))
+    hyper_loss = .5*np.dot([.16, .81], amplitude**2)
+    np.testing.assert_allclose(d['dissipation_E_drag'], drag_loss, atol=2e-12, rtol=0)
+    np.testing.assert_allclose(d['dissipation'], drag_loss+hyper_loss, atol=2e-12, rtol=0)
+    spectra = transfer_spectra(model, z, t=result.final.t)
+    np.testing.assert_allclose(spectra['diss_E_drag_low'][[0, -1]],
+                               [.1*(.5**2+.25**2)*np.exp(-.04), drag_loss], atol=2e-12, rtol=0)
+    np.testing.assert_allclose(spectra['diss_Q_drag_low'][-1], .1*amplitude[1]**2/18,
+                               atol=2e-12, rtol=0)
 
 
 def test_flux_against_trigonometric_advective_reference():
@@ -74,3 +105,23 @@ def test_damping_zero_mode_and_load_validation():
     model = ForcedFourierMHD(s, .01, .1, force=lambda t: bad)
     with pytest.raises(ValueError, match='divergence'):
         model.force(0)
+
+
+def test_constant_forcing_is_validated_and_owned_by_the_model():
+    s = FourierSpace(12, 12)
+    force = s.to_spectral(np.array([[np.sin(s.y), np.zeros(s.shape)],
+                                    [np.zeros(s.shape), np.cos(s.x)]]))
+    model = ForcedFourierMHD(s, .01, .1, force=force)
+    expected = force.copy()
+    force.fill(0.)
+    np.testing.assert_array_equal(model.force(1.), expected)
+    assert not model.force(1.).flags.writeable
+
+    # A mutable callback is still checked on every call, even if it reuses its buffer.
+    model = ForcedFourierMHD(s, .01, .1, force=lambda t: force)
+    model.force(0.)
+    force[1, 0, 0, 1] = 1.
+    with pytest.raises(ValueError, match='divergence'):
+        model.force(1.)
+    with pytest.raises(ValueError, match='divergence'):
+        ForcedFourierMHD(s, .01, .1, force=force)

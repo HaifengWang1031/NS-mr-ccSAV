@@ -58,6 +58,9 @@ assert result.status == 'complete', result.error
 
 外力回调返回 **已过滤、未投影** 的谱速度载荷；可通过 `s.velocity(u,v,project=False)` 或 `s.to_spectral(stack)` 构造。`s.velocity` 默认投影，适合初值。`model.vector(state)` 返回谱场，`model.state(t,z,r)` 返回实数场。零外力无需提供回调。
 
+`FourierSpace` 使用 pyFFTW，默认 `fft_workers=1`，可显式传入 `fft_workers=4`。
+归一化仍为 `norm="forward"`；严格去混叠、调用者数组所有权和全格点散度检查不变。
+
 `integrate_adaptive` 的用法与既有模型相同；二阶格式设置 `estimator_order=2`，三阶格式为 3，误差范数直接使用上述物理 L2 内积。最后接受节点仍严格等于 `initial.t+T`，终点短步继续执行误差与阶段检查。`ScalarErrorControl` 沿用既有局部缺陷定义，实验入口仅为 SDIRK3-mrSAV 提供联合控制选项；它不代表全局 `|r|` 误差上界。
 
 独立算例、存储、分析及验证入口见 periodic_ns README（本地材料：`../experiments/periodic_ns/README.md`）。长期湍流、高雷诺数、3D、混合边界及 MPI 尚未验证。周期 MAC 同条件对照尚未实现，不能用既有无滑移 MAC 计时推断周期算法加速比。
@@ -74,3 +77,34 @@ assert result.status == 'complete', result.error
 六格式的零解验证公开接口兼容。该零解测试不建立Euler/SDIRK2在非零MHD算例上的精度、
 稳定性或物理研究资格，原非零扩散/受迫剪切时间验证仍限SDIRK3。
 固定步 Orszag–Tang 入口、物理诊断及验证范围见实验说明（本地材料：`../experiments/periodic_mhd/README.md`）。
+
+## Banerjee–Pandit R1
+
+本地算例 `experiments/mhd_r1` 按 [arXiv:1903.11160v1](https://arxiv.org/abs/1903.11160v1)
+式 (5)–(6) 与表 I：双周期 \([0,2\pi)^2\)，\(k_{\rm inj}=2\)，两场均取
+四阶系数 \(10^{-8}\) 与常数摩擦 \(0.1\)，不启用逆四阶耗散。速度外力为
+\((0,-0.1\sin(2x))\)，磁场外力为 \((0.01\sin(2y),0)\)，使用论文的
+\(B=\hat z\times\nabla\psi\) 符号。初值采用固定种子 17 的 \(k=1\) 相位扰动，
+两场 RMS 均为 \(10^{-3}\)，不把它当成原文初值。
+
+```sh
+run=$(OPENBLAS_NUM_THREADS=1 uv run --locked python -B -m experiments.mhd_r1.run \
+    --n 48 --final-time 10 --dt .025 --spectrum-every 20 --seed 17) &&
+uv run --locked python -B -m experiments.mhd_r1.analyze "$run"
+```
+
+R1 固定步入口只用 `--fft-workers` 控制 pyFFTW 线程数，无需额外安装选项。EIT 短跑的
+四线程配置同时设置 `OMP_NUM_THREADS=8`；不要把该节点的测量当作其他主机的最佳线程数。
+配置记录线程数，运行来源记录 pyFFTW 和 FFTW 版本。
+SDIRK3-mr-ccSAV + I 使用独立的 `experiments.mhd_r1.adaptive_run`，支持自然节点暂停、
+校验续算和流式保存，见[自适应短试命令](../experiments/mhd_r1/README.md#本机短试与续算)
+（本地材料）。此固定步命令及 `analyze` 仍使用 v1。
+
+运行目录 `runs/mhd_r1/` 保存配置、来源、初末场、逐步收支与抽样谱；同配置、同来源的完整记录
+可复用，`--rerun` 强制创建新尝试。报告只读显式完整记录，输出到 `reports/mhd_r1/`。
+能量为面积平均的 \(|u|^2/2\) 与 \(|B|^2/2\)，壳 \(j\) 取 \(j-1<|k|\le j\)；
+`--start` 跳过此前的谱样本，对实际保留时间区间作梯形时间平均。
+
+默认仅跑小网格启动试算，用固定步普通 SDIRK3，不是论文的二阶 RK。原文
+\(1024^2\) 和统计稳态后的约 \(100\tau_{\rm eddy}\) 采样未执行；
+当前报告不拟合谱斜率或生成 PDF 统计。见[试算数据](validation.md#banerjeepandit-r1-小网格试算)。

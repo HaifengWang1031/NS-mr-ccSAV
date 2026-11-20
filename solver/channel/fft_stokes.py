@@ -5,7 +5,7 @@ from time import perf_counter
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.fft import irfft, rfft
+from pyfftw.interfaces.scipy_fft import irfft, rfft
 from scipy.linalg.lapack import zgbtrf, zgbtrs
 
 from ..mac.grid import Array

@@ -196,6 +196,20 @@ of local research/restoration evidence. See [retention and recovery](core-locali
 
 ## Confirmed extensions and historical scope
 
+Banerjee–Pandit R1 startup pilot: `ForcedFourierMHD` adds optional constant
+drag in both fields, including the zero mode. With drag unset, inverse-cascade
+damping and diagnostic columns are unchanged. The local `mhd_r1` experiment
+uses the v1 paper force and dissipation, seeded low-mode initial fields and
+fixed-step SDIRK3. Record sampled shell energies and nonlinear fluxes on
+accepted nodes; only explicit complete records enter read-only energy/spectrum
+reports. The small-grid run does not qualify the paper-resolution stationary
+statistics. See [R1 usage](fourier.md#banerjeepandit-r1).
+独立 R1 自适应入口复用相同物理设置，采用 SDIRK3-mr-ccSAV + I；逐试步、逐接受节点
+流式保存，按实际时间取最近接受节点（等距取早）写谱和四场。检查点只在自然节点提交，
+保存控制器历史、源环境和采样游标；暂停及崩溃续算不改变全局终点和自适应节点。
+v1 定步读写不变；本机小网格证据不授予 EIT 生产、长期稳态或 PDF 结论。见
+[验证记录](validation.md#r1-自适应记录与自然节点续算)。
+
 2026-11-07 requested inverse-cascade reproduction: independent `inverse_cascade`
 experiment uses the exact Seshasayanan et al. (2014) mechanical/magnetic forcing
 and equal fourth-order plus negative-fourth-order dissipation on the existing

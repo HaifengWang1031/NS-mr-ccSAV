@@ -3,8 +3,8 @@ from collections.abc import Callable
 
 import numpy as np
 from numba import njit
-from scipy.fft import dctn, idctn
 
+from ._transforms import TensorTransforms
 from .grid import Array, MACGrid
 
 
@@ -85,9 +85,11 @@ class WallPairPreconditioner:
     final no-slip residuals are unchanged in either mode.
     """
 
-    def __init__(self, grid: MACGrid, eigenvalues: Array, *, cross: bool = False) -> None:
+    def __init__(self, grid: MACGrid, eigenvalues: Array, transforms: TensorTransforms, *,
+                 cross: bool = False) -> None:
         self._grid = grid
         self._cross = cross
+        self._transforms = transforms
         self._vertex = eigenvalues[1:, 1:]
         self._poisson = np.zeros_like(eigenvalues)
         np.divide(1., eigenvalues, out=self._poisson, where=eigenvalues != 0)
@@ -118,9 +120,11 @@ class WallPairPreconditioner:
         diagonal[0, 0] = 0
         px, py = self._px, self._py
         sx, sy = self._sx, self._sy
+        transform = self._transforms.transform
 
         def apply(rhs: Array) -> Array:
-            src = dctn(rhs.reshape(grid.ny, grid.nx), type=2, norm='ortho')
+            src = transform(rhs.reshape(grid.ny, grid.nx, 1), ('dct2', 'dct2'),
+                            inverse=False, overwrite=False)[:, :, 0]
             src[0, 0] = 0
             # Form the pressure traces of T, then add their adjoint lifting in
             # the same DCT basis: no extra forward or backward transform.
@@ -142,7 +146,7 @@ class WallPairPreconditioner:
             u[:, 1:] = zu * sx
             v[:, 1:] = zv * sy
             _backfill(src, poisson, diagonal, viscosity, px, py, u, v)
-            return idctn(src, type=2, norm='ortho', overwrite_x=True).ravel()
+            return transform(src[:, :, None], ('dct2', 'dct2'), inverse=True, overwrite=True).ravel()
 
         self._shift, self._apply = key, apply
         return apply

@@ -16,18 +16,21 @@ def test_bounded_history_and_joint_pi_continuation_keep_the_natural_trajectory()
     options = {'controller': controller, 'scalar_control': ScalarErrorControl(1e-3, 1000.)}
     full = integrate_adaptive(model, SDIRK3MRSAV(1000.), initial, .4, .001, **options)
 
-    def stop_at_natural_node(result):
-        if result.accepted_steps == 5:
-            raise RuntimeError('intentional checkpoint boundary')
-
-    prefix = integrate_adaptive(model, SDIRK3MRSAV(1000.), initial, .4, .001,
-                                retain_history=False, on_advance=stop_at_natural_node, **options)
-    assert prefix.status == 'failed' and prefix.accepted_steps == 5
+    reached = []
+    prefix = integrate_adaptive(model, SDIRK3MRSAV(1000.), initial, None, .001,
+                                end_time=.4, retain_history=False,
+                                snapshots=[0., .1, .4],
+                                on_advance=lambda result: reached.append(result.final.t),
+                                pause_requested=lambda: len(reached) == 5, **options)
+    assert prefix.status == 'paused' and prefix.accepted_steps == 5 and prefix.final.t == reached[-1]
+    assert prefix.snapshot_requests == prefix.snapshot_times == [0.]
     assert prefix.continuation.previous_u is not None
     assert prefix.continuation.previous_r is not None
-    tail = integrate_adaptive(model, SDIRK3MRSAV(1000.), prefix.final, .4-prefix.final.t, .001,
-                              retain_history=False, continuation=prefix.continuation, **options)
-    assert full.status == tail.status == 'complete'
+    tail = integrate_adaptive(model, SDIRK3MRSAV(1000.), prefix.final, None, .001,
+                              end_time=.4, retain_history=False, continuation=prefix.continuation,
+                              snapshots=[.1, .4], **options)
+    assert full.status == tail.status == 'complete' and tail.final.t == .4
+    assert tail.snapshot_requests == [.1, .4] and tail.snapshot_times[-1] == .4
     assert len(tail.times) == 2 and len(tail.stages) == len(tail.attempts) == 1
     assert tail.continuation.accepted_steps == full.accepted_steps
     assert tail.continuation.attempted_steps == full.attempted_steps

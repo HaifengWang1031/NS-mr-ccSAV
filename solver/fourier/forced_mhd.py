@@ -1,4 +1,4 @@
-"""Fourth-order/negative-fourth-order dissipative MHD; shared SAV stages unchanged."""
+"""Forced MHD with fourth-order dissipation, inverse-fourth-order damping and drag."""
 from collections.abc import Callable
 
 import numpy as np
@@ -8,25 +8,41 @@ from .space import ComplexArray, FourierSpace, RealArray
 
 
 class ForcedFourierMHD(FourierMHD):
-    """Equal u/B damping nu_plus*k^4 + nu_minus*k^-4 (zero mode untouched).
+    """Equal u/B damping nu_plus*k^4 + nu_minus*k^-4 + drag.
 
-    nu remains nu_plus at the shared stage seam; apply_K carries both multipliers.
+    The inverse term vanishes at k=0, but drag acts there too.
+    nu remains nu_plus at the shared stage seam; apply_K carries all multipliers.
     Forcing is an additive physical load, not multiplied by the SAV coupling.
+
+    A constant spectral force is copied and validated once; a callback is
+    validated on each evaluation.
     """
 
     def __init__(self, space: FourierSpace, nu_plus: float, nu_minus: float, *,
-                 force: Callable[[float], ComplexArray], tolerance: float = 1e-10) -> None:
+                 force: ComplexArray | Callable[[float], ComplexArray], drag: float = 0.,
+                 tolerance: float = 1e-10) -> None:
         super().__init__(space, nu_plus, nu_plus, tolerance=tolerance)
         if not np.isfinite(nu_minus) or nu_minus < 0:
             raise ValueError('nu_minus must be finite and nonnegative')
+        if not np.isfinite(drag) or drag < 0:
+            raise ValueError('drag must be finite and nonnegative')
         self.nu_minus = nu_minus
+        self.drag = drag
         self.small = nu_plus*space.k2**2
         self.large = nu_minus*space.inverse_k2**2
-        self._k = (self.small+self.large)[None, None]/nu_plus
-        self._external_force = force
+        damping = self.small+self.large
+        if drag:
+            damping += drag
+        self._k = damping[None, None]/nu_plus
+        if callable(force):
+            self.force = lambda t: self._validated_force(np.asarray(force(t)))
+        else:
+            constant = self._validated_force(np.array(force, copy=True))
+            constant.flags.writeable = False
+            self._constant_force = constant
+            self.force = lambda t: constant
 
-    def _evaluate_force(self, t: float) -> ComplexArray:
-        value = np.asarray(self._external_force(t))
+    def _validated_force(self, value: ComplexArray) -> ComplexArray:
         if value.shape != self._zero.shape:
             raise ValueError('Expected paired MHD forcing')
         for block in value:
@@ -35,23 +51,26 @@ class ForcedFourierMHD(FourierMHD):
             raise ValueError('MHD forcing must be divergence free')
         return value
 
-    def diagnostics(self, state: MHDState) -> dict[str, float]:
+    def diagnostics_from_vector(self, state: MHDState, z: ComplexArray) -> dict[str, float]:
         s = self.space
-        z = self.vector(state)
         forcing = self.force(state.t)
         a = flux_potential(s, z[1])
         ga = flux_potential(s, forcing[1])
-        result = super().diagnostics(state)
-        result.update(power_u=s.inner(z[0], forcing[0])/s.area,
-                      power_B=s.inner(z[1], forcing[1])/s.area,
-                      potential_squared=.5*s.inner(a, a)/s.area,
-                      power_Q=s.inner(a, ga)/s.area,
+        result = self._field_diagnostics(z, state.r)
+        result.update(power_u=self.inner(z[0], forcing[0])/s.area,
+                      power_B=self.inner(z[1], forcing[1])/s.area,
+                      potential_squared=.5*self.inner(a, a)/s.area,
+                      power_Q=self.inner(a, ga)/s.area,
                       mean_u=float(z[0, 0, 0, 0].real), mean_v=float(z[0, 1, 0, 0].real),
                       mean_Bx=float(z[1, 0, 0, 0].real), mean_By=float(z[1, 1, 0, 0].real))
         for name, multiplier in (('small', self.small), ('large', self.large)):
-            result['dissipation_E_'+name] = s.inner(z, multiplier*z)/s.area
-            result['dissipation_Q_'+name] = s.inner(a, multiplier*a)/s.area
+            result['dissipation_E_'+name] = self.inner(z, multiplier*z)/s.area
+            result['dissipation_Q_'+name] = self.inner(a, multiplier*a)/s.area
         result['dissipation'] = result['dissipation_E_small']+result['dissipation_E_large']
+        if self.drag:
+            result['dissipation_E_drag'] = 2*self.drag*result['total_energy']
+            result['dissipation_Q_drag'] = 2*self.drag*result['potential_squared']
+            result['dissipation'] += result['dissipation_E_drag']
         result['power'] = result['power_u']+result['power_B']
         return result
 
@@ -73,11 +92,10 @@ def transfer_spectra(model: FourierMHD, z: ComplexArray, t: float | None = None)
     averages, not integrals. Flux is positive out of the low-pass ball. These
     are PDE fluxes evaluated on the state, not a reconstruction of RK stage work.
 
-    With ``t`` supplied and an additive force available, the same call also returns
-    cumulative low-pass energy, injection and both dissipation channels, so that
-    ``dE_<K/dt = P_<K - D+_<K - D-_<K - Pi_E(K)`` can be checked per shell. The
-    identity uses exact shell-summed mode contributions, never a shell-centre
-    wavenumber approximation.
+    The low-pass energy balance is power minus the returned dissipation
+    channels and Pi_E(K). The drag columns are present only for nonzero drag.
+    With ``t`` supplied the spectrum also includes the external power.
+    The identity sums exact mode contributions, not shell-centre approximations.
     """
     s = model.space
     nonlinear = model.nonlinear(z)
@@ -107,6 +125,9 @@ def transfer_spectra(model: FourierMHD, z: ComplexArray, t: float | None = None)
         result['diss_E_minus_low'] = np.cumsum(shell_sum(large*damping))
         result['diss_Q_plus_low'] = np.cumsum(shell_sum(small*np.abs(a)**2))
         result['diss_Q_minus_low'] = np.cumsum(shell_sum(large*np.abs(a)**2))
+    if isinstance(model, ForcedFourierMHD) and model.drag:
+        result['diss_E_drag_low'] = 2*model.drag*result['E_low']
+        result['diss_Q_drag_low'] = 2*model.drag*result['Q_low']
     if t is not None and force is not None:
         forcing = force(t)
         ga = flux_potential(s, forcing[1])

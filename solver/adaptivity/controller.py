@@ -1,6 +1,7 @@
 """I and PI controllers for the four-stage IMEX-SDIRK3(2) embedded pair."""
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from math import isfinite
 from time import perf_counter, process_time
 from typing import Any, Literal
 
@@ -123,7 +124,7 @@ def _error(model: Model, old: Any, high: Any, low: Any, controller: IController,
     return float(np.sqrt(squared) / scale)
 
 
-def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, initial_step: float,
+def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float | None, initial_step: float,
                        *, controller: IController = IController(),
                        snapshots: list[float] | None = None,
                        error_norm: Callable[[Any], float] | None = None,
@@ -135,15 +136,29 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
                        retain_history: bool = True,
                        continuation: AdaptiveContinuation | None = None,
                        on_attempt: Callable[[dict[str, float | bool | str]], None] | None = None,
-                       on_advance: Callable[[AdaptiveResult], None] | None = None) -> AdaptiveResult:
+                       on_advance: Callable[[AdaptiveResult], None] | None = None,
+                       pause_requested: Callable[[], bool] | None = None,
+                       end_time: float | None = None,
+                       cfl_control: tuple[float, Callable[[dict[str, float]], float]] | None = None,
+                       reuse_accepted_vector: bool = False,
+                       ) -> AdaptiveResult:
     """Advance the order-three state; rejected trials never change the accepted state.
 
-    T is a duration from initial.t. Snapshot requests are absolute physical times
-    and map to the nearest accepted node (earlier node wins an exact tie).
-    The terminal step reaches initial.t+T exactly and may be below min_step;
+    Supply either duration T from initial.t or an absolute end_time, not both.
+    Snapshot requests are absolute and map to the nearest accepted node (earlier
+    node wins an exact tie). After all accepted-node observers, pause_requested
+    may return a natural-node continuation; snapshot requests past it are not emitted.
+    The terminal step reaches the specified endpoint exactly and may be below min_step;
     it still passes the same error and stage checks as every other trial.
     With scalar_control, accept max(E_u,E_r)<=1 and take the smaller component
     step proposal. Velocity and scalar use their own orders and PI histories.
+    Optional cfl_control is (positive CFL limit, characteristic rate from diagnostics).
+    It rejects h*max(old_rate, trial_rate) above the limit, even at a forced floor,
+    and limits the next proposal using the controller safety and accepted rate.
+    A trial record includes 'cfl' if the CFL check was reached.
+    Packed-vector hooks are opt-in. With reuse_accepted_vector, the scheme and
+    observers treat the accepted state and its vector as read-only. Only the
+    exact repacked accepted state is cached; a new invocation rebuilds it.
     Explicit force policy clamps ordinary proposals to min_step and permits
     finite over-tolerance trials exactly at that floor. Nonfinite states/errors,
     failed stage solves and diagnostics are still rejected. Shorter terminal
@@ -151,11 +166,16 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
     """
     if min_step_policy not in ('fail', 'force'):
         raise ValueError('Unknown min_step_policy')
-    if not np.isfinite([T, initial_step, initial.t]).all() or T <= 0 or initial_step <= 0:
-        raise ValueError('T and initial_step must be finite and positive')
+    if (T is None) == (end_time is None):
+        raise ValueError('Specify exactly one of T or end_time')
+    end = initial.t+T if T is not None else end_time
+    if end is None or not np.isfinite([end, initial_step, initial.t]).all() \
+            or end <= initial.t or initial_step <= 0:
+        raise ValueError('The endpoint must be after initial.t and initial_step must be finite and positive')
     if initial_step < controller.min_step:
         raise ValueError('initial_step is below min_step')
-    end = initial.t + T
+    if pause_requested is not None and strict_snapshots:
+        raise ValueError('Pause supports natural nodes, not strict snapshot partitions')
     requests = [] if snapshots is None else list(snapshots)
     if any(not np.isfinite(t) or t < initial.t or t > end for t in requests):
         raise ValueError('Snapshot time outside integration interval')
@@ -163,10 +183,18 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
         raise ValueError('Strict snapshot times must be distinct and increasing')
     best = [(abs(t-initial.t), initial) for t in requests]
     result = AdaptiveResult(initial, [initial.t], [model.diagnostics(initial)])
+    cfl_limit, cfl_rate = cfl_control if cfl_control is not None else (float('inf'), None)
+    current_rate = 0.
+    if cfl_rate is not None:
+        if not isfinite(cfl_limit) or cfl_limit <= 0:
+            raise ValueError('CFL limit must be finite and positive')
+        current_rate = cfl_rate(result.diagnostics[-1])
+        if not isfinite(current_rate) or current_rate < 0:
+            raise ValueError('Characteristic rate must be finite and nonnegative')
     if continuation is not None:
         if strict_snapshots:
             raise ValueError('Continuation supports natural nodes, not strict snapshot partitions')
-        if not np.isfinite(continuation.step) or not controller.min_step <= continuation.step <= controller.max_step:
+        if not np.isfinite(continuation.step) or not 0 < continuation.step <= controller.max_step:
             raise ValueError('Invalid continuation step')
         history_values = [v for v in (continuation.previous_error, continuation.previous_u,
                                       continuation.previous_r) if v is not None]
@@ -186,6 +214,13 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
     boundary_steps_remaining = 0
     if strict_snapshots and requests and requests[0] == initial.t:
         output_index = 1
+    diagnostics_from_vector = step_from_vector = None
+    if reuse_accepted_vector:
+        diagnostics_from_vector = getattr(model, 'diagnostics_from_vector', None)
+        step_from_vector = getattr(scheme, 'step_from_vector', None)
+        if diagnostics_from_vector is None or step_from_vector is None:
+            raise ValueError('Accepted-vector reuse requires step_from_vector and diagnostics_from_vector')
+    accepted_vector = None
     start = perf_counter()
     cpu_start = process_time()
     while result.final.t < end:
@@ -239,9 +274,17 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
         error_u = float('inf')
         error_r = float('nan')
         scalar_defect = float('nan')
+        cfl = None
+        trial_rate = current_rate
         trial = None
         try:
-            trial = scheme.step(model, result.final, step)
+            if step_from_vector is None:
+                trial = scheme.step(model, result.final, step)
+            else:
+                if accepted_vector is None:
+                    accepted_vector = model.vector(result.final)
+                old = accepted_vector
+                trial = step_from_vector(model, result.final, step, old)
             if trial.embedded_velocity is None:
                 raise ValueError('Scheme does not provide an embedded velocity')
             high = model.vector(trial.state)
@@ -250,8 +293,10 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
             if not np.isfinite(high).all() or not np.isfinite(trial.embedded_velocity).all() \
                     or not np.isfinite(trial.state.r):
                 raise FloatingPointError('Nonfinite trial state')
-            error_u = _error(model, model.vector(result.final), high,
-                             trial.embedded_velocity, controller, error_norm)
+            if step_from_vector is None:
+                old = model.vector(result.final)
+            error_u = _error(model, old, high, trial.embedded_velocity, controller, error_norm)
+            del old
             error = error_u
             if scalar_control is not None:
                 scalar_defect = scalar_control.defect(result.final.r, trial.state.r, step)
@@ -262,9 +307,18 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
             elif error > 1. and not force_floor:
                 reason = 'error_exceeded'
             else:
-                diagnostic = model.diagnostics(trial.state)
+                diagnostic = (model.diagnostics(trial.state)
+                              if terminal_step or diagnostics_from_vector is None
+                              else diagnostics_from_vector(trial.state, high))
                 if not all(np.isfinite(value) for value in diagnostic.values()):
                     raise FloatingPointError('Nonfinite diagnostic')
+                if cfl_rate is not None:
+                    trial_rate = cfl_rate(diagnostic)
+                    if not isfinite(trial_rate) or trial_rate < 0:
+                        raise FloatingPointError('Invalid trial characteristic rate')
+                    cfl = step*max(current_rate, trial_rate)
+                    if cfl > cfl_limit:
+                        reason = 'cfl_exceeded'
         except (FloatingPointError, RuntimeError, np.linalg.LinAlgError) as exc:
             reason = f'{type(exc).__name__}: {exc}'
         if reason:
@@ -275,6 +329,8 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
                 scalar_error = error_r if np.isfinite(error_r) else float('inf')
                 factor = min(factor, IController.accepted_factor(
                     scalar_controller, scalar_error, None))
+            if reason == 'cfl_exceeded' and cfl is not None:
+                factor = min(factor, controller.safety*(cfl_limit/cfl))
         else:
             factor = controller.accepted_factor(error_u, previous_u)
             if scalar_control is not None:
@@ -295,6 +351,8 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
                                 'controller': type(controller).__name__,
                                 'elapsed_seconds': perf_counter()-start-result.observer_wall_seconds,
                                 'cpu_seconds': process_time()-cpu_start-result.observer_cpu_seconds})
+        if cfl is not None:
+            result.attempts[-1]['cfl'] = cfl
         result.attempted_steps += 1
         if not retain_history:
             result.attempts[:] = result.attempts[-1:]
@@ -327,11 +385,16 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
             continue
         assert trial is not None
         rejections = 0
+        current_rate = trial_rate
         previous_error = error
         previous_u = error_u
         if scalar_control is not None:
             previous_r = error_r
         result.final = trial.state
+        if reuse_accepted_vector:
+            # A rejected trial never reaches here. The terminal state's time
+            # alignment can reconstruct its fields, so do not cache that pack.
+            accepted_vector = None if terminal_step else high
         if strict_snapshots and output_index < len(requests) and \
                 abs(trial.state.t-requests[output_index]) <= 8*np.finfo(float).eps*max(1.,abs(trial.state.t)):
             output_index += 1
@@ -359,6 +422,8 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
                 step = min(step*factor, controller.max_step)
         else:
             step = min(step*factor, controller.max_step)
+        if cfl_rate is not None and current_rate > 0 and not boundary_steps_remaining:
+            step = min(step, (controller.safety*cfl_limit)/current_rate)
         if min_step_policy == 'force' and not boundary_steps_remaining:
             step = max(step, controller.min_step)
         result.continuation = AdaptiveContinuation(
@@ -380,10 +445,14 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
         if progress is not None:
             progress(result.accepted_steps, trial.state.t,
                      perf_counter()-start-result.observer_wall_seconds)
-        if on_advance is not None:
+        if on_advance is not None or pause_requested is not None:
             observer_wall_start, observer_cpu_start = perf_counter(), process_time()
             try:
-                on_advance(result)
+                if on_advance is not None:
+                    on_advance(result)
+                if result.final.t < end and pause_requested is not None and pause_requested():
+                    result.status = 'paused'
+                    break
             except Exception as exc:
                 result.status, result.error = 'failed', f'Advance observer failed: {type(exc).__name__}: {exc}'
                 break
@@ -391,6 +460,8 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float, ini
                 result.observer_cpu_seconds += process_time()-observer_cpu_start
                 result.observer_wall_seconds += perf_counter()-observer_wall_start
     for request, (_, state) in zip(requests, best):
+        if result.status == 'paused' and request > result.final.t:
+            continue
         result.snapshot_requests.append(request)
         result.snapshot_times.append(state.t)
         result.snapshots.append(state)
