@@ -1,7 +1,19 @@
 """Centered dual-cell MAC fluxes. No fastmath; odd tangential wall extension."""
 import numpy as np
-from numba import njit
+from numba import literal_unroll, njit
 from .grid import Array
+
+@njit(cache=True)
+def combine_fields(terms: tuple[tuple[float, Array], ...]) -> Array:
+    """Accumulate MAC stage fields in one pass, in the caller's term order."""
+    result = np.empty(terms[0][1].shape, dtype=np.float64)
+    for i in range(result.size):
+        total = 0.0
+        for term in literal_unroll(terms):
+            total += term[0] * term[1].flat[i]
+        result.flat[i] = total
+    return result
+
 
 @njit(cache=True)
 def convection(u: Array, v: Array, hx: float, hy: float) -> tuple[Array, Array]:

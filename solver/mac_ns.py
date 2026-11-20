@@ -7,7 +7,7 @@ from .mac.grid import MACGrid, Array
 from .mac.operators import MACOperators
 from .mac.stokes import DirectStokes, StokesBackend, StokesResult
 from .mac.tensor_stokes import TensorStokes
-from .mac.kernels import convection
+from .mac.kernels import combine_fields, convection
 from .model import SolveResult
 
 class MACNavierStokes:
@@ -45,6 +45,9 @@ class MACNavierStokes:
 
     def combine(self, *terms: tuple[float, Array]) -> Array:
         """Sum of scalar*field pairs in the given order; sized by the first field."""
+        first = terms[0][1]
+        if all(field.shape == first.shape and field.dtype == np.float64 for _, field in terms):
+            return combine_fields(terms)
         total=np.zeros_like(terms[0][1],dtype=float)
         for coefficient,field in terms:
             total+=coefficient*field
