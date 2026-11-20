@@ -1,0 +1,105 @@
+"""Fused full-grid passes for the wall-reduced MAC Stokes solver."""
+import numpy as np
+from numba import njit
+
+from .grid import Array
+
+
+@njit(cache=True)
+def wall_traces(fu: Array, fv: Array, sx: Array, sy: Array, weight: Array,
+                px: Array, py: Array) -> tuple[Array, Array]:
+    ny, nx = weight.shape
+    cols = fu.shape[2]
+    u = np.zeros((2, nx, cols))
+    v = np.zeros((2, ny, cols))
+    for j in range(ny):
+        y = sy[j, 0, 0]
+        for i in range(nx):
+            x = sx[0, i, 0]
+            for c in range(cols):
+                curl = (y*fu[j+1, i, c] - x*fv[j, i+1, c])*weight[j, i]
+                uc, vc = y*curl, -x*curl
+                for side in range(2):
+                    u[side, i, c] += py[side, j+1]*uc
+                    v[side, j, c] += px[side, i+1]*vc
+    return u, v
+
+
+@njit(cache=True)
+def recover_modes(fu: Array, fv: Array, sx: Array, sy: Array, weight: Array,
+                  poisson: Array) -> Array:
+    """Recover pressure modes and overwrite the owned force buffers with velocity modes."""
+    ny, nx = poisson.shape
+    cols = fu.shape[2]
+    pressure = np.empty((ny, nx, cols))
+    for j in range(ny):
+        y = sy[j-1, 0, 0] if j else 0.
+        for i in range(nx):
+            x = sx[0, i-1, 0] if i else 0.
+            for c in range(cols):
+                u = fu[j, i-1, c] if i else 0.
+                v = fv[j-1, i, c] if j else 0.
+                pressure[j, i, c] = (-x*u-y*v)*poisson[j, i]
+                if i and j:
+                    curl = (y*u-x*v)*weight[j-1, i-1]
+                    fu[j, i-1, c] = y*curl
+                    fv[j-1, i, c] = -x*curl
+                else:
+                    if i:
+                        fu[j, i-1, c] = 0.
+                    if j:
+                        fv[j-1, i, c] = 0.
+    return pressure
+
+
+@njit(cache=True)
+def full_residuals(u: Array, p: Array, f: Array, hx: float, hy: float,
+                   mass: float, viscosity: float) -> tuple[float, float, float, bool]:
+    """Check every packed velocity face and pressure cell for all RHS columns."""
+    ny, nx, cols = p.shape
+    nu = ny*(nx-1)
+    ax, ay = 1/hx**2, 1/hy**2
+    defect = force = divergence = vmax = 0.
+    finite = True
+    for component in range(2):
+        width, height, offset = nx-1+component, ny-component, component*nu
+        for j in range(height):
+            for i in range(width):
+                k = offset+j*width+i
+                wall_x = component == 1 and (i == 0 or i == width-1)
+                wall_y = component == 0 and (j == 0 or j == height-1)
+                diagonal = (2+wall_x)*ax+(2+wall_y)*ay
+                for c in range(cols):
+                    value = u[k, c]
+                    r = mass*value
+                    if viscosity:
+                        lap = diagonal*value
+                        if i:
+                            lap -= ax*u[k-1, c]
+                        if i+1 < width:
+                            lap -= ax*u[k+1, c]
+                        if j:
+                            lap -= ay*u[k-width, c]
+                        if j+1 < height:
+                            lap -= ay*u[k+width, c]
+                        r += viscosity*lap
+                    if component == 0:
+                        r += (p[j, i+1, c]-p[j, i, c])/hx
+                    else:
+                        r += (p[j+1, i, c]-p[j, i, c])/hy
+                    r -= f[k, c]
+                    finite = finite and np.isfinite(value) and np.isfinite(r)
+                    defect = max(defect, abs(r))
+                    force = max(force, abs(f[k, c]))
+                    vmax = max(vmax, abs(value))
+    for j in range(ny):
+        for i in range(nx):
+            for c in range(cols):
+                east = u[j*(nx-1)+i, c] if i < nx-1 else 0.
+                west = u[j*(nx-1)+i-1, c] if i else 0.
+                north = u[nu+j*nx+i, c] if j < ny-1 else 0.
+                south = u[nu+(j-1)*nx+i, c] if j else 0.
+                div = (east-west)/hx+(north-south)/hy
+                finite = finite and np.isfinite(p[j, i, c]) and np.isfinite(div)
+                divergence = max(divergence, abs(div))
+    return defect/(1+force), divergence, vmax, finite

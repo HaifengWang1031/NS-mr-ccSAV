@@ -5,6 +5,7 @@ from time import perf_counter
 import numpy as np
 from scipy.sparse.linalg import LinearOperator, cg
 
+from ._wall_kernels import full_residuals, recover_modes, wall_traces
 from ._wall_preconditioner import _cross_action, _curl_edges, _pressure_edges, _wall_matrix
 from .grid import Array, MACGrid
 from .stokes import StokesResult
@@ -80,10 +81,7 @@ class WallReducedStokes(TensorStokes):
         if self._wall_system is None:
             return (0,)*fu.shape[2]
         wall, preconditioner = self._wall_system
-        sx, sy = self._sx, self._sy
-        curl = (sy*fu[1:] - sx*fv[:, 1:])*self._weight[:, :, None]
-        ru = np.einsum('ay,yic->aic', self._py[:, 1:], sy*curl)
-        rv = np.einsum('ax,jxc->ajc', self._px[:, 1:], -sx*curl)
+        ru, rv = wall_traces(fu, fv, self._sx, self._sy, self._weight, self._px, self._py)
         iterations = []
         for col in range(fu.shape[2]):
             trace = np.concatenate((ru[:, :, col].ravel(), rv[:, :, col].ravel()))
@@ -119,37 +117,16 @@ class WallReducedStokes(TensorStokes):
         fv = _transform(force[g.nu:].reshape(ny-1, nx, cols), self._v_basis, False, True)
         iterations = self._correct_forces(fu, fv, viscosity)
 
-        sx, sy = self._sx, self._sy
-        curl = (sy*fu[1:] - sx*fv[:, 1:])*self._weight[:, :, None]
-        pressure_modes = np.zeros((ny, nx, cols))
-        pressure_modes[:, 1:] -= sx*fu
-        pressure_modes[1:, :] -= sy*fv
-        pressure_modes *= self._poisson[:, :, None]
-        fu[0] = 0
-        fu[1:] = sy*curl
-        fv[:, 0] = 0
-        fv[:, 1:] = -sx*curl
+        pressure_modes = recover_modes(fu, fv, self._sx, self._sy, self._weight, self._poisson)
         u = _transform(fu, self._u_basis, True, True).reshape(g.nu, cols)
         v = _transform(fv, self._v_basis, True, True).reshape(g.nv, cols)
         velocity = np.concatenate((u, v))
         pressure = _transform(pressure_modes, self._pressure_basis, True, True)
 
-        if viscosity:
-            defect = self.ops.apply_K(velocity)
-            defect *= viscosity
-            if mass == 1:
-                defect += velocity
-            elif mass:
-                defect += mass*velocity
-        else:
-            defect = mass*velocity
-        defect -= self._divergence_transpose(pressure.reshape(g.np, cols))
-        defect -= force
-        residual = float(np.max(np.abs(defect))/(1+np.max(np.abs(force))))
-        divergence = float(np.max(np.abs(self._divergence(velocity))))
-        if (not np.isfinite(pressure).all() or not np.isfinite(velocity).all()
-                or residual > self.tolerance
-                or divergence > self.tolerance*(1+np.max(np.abs(velocity)))):
+        residual, divergence, vmax, finite = full_residuals(
+            velocity, pressure, force, g.hx, g.hy, mass, viscosity,
+        )
+        if not finite or residual > self.tolerance or divergence > self.tolerance*(1+vmax):
             raise RuntimeError(f'Stokes residual={residual:.3e}, divergence={divergence:.3e}')
         self.solve_seconds += perf_counter()-start
         self.total_iterations += sum(iterations)
