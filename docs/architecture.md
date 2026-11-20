@@ -185,6 +185,9 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   显式访问 `ops.K/D/G` 仍会组装相应稀疏矩阵。`wall_pair` 与固定 $\beta=1$ 的 `wall_cross`
   共享[壁面预条件与最近移位缓存](../solver/mac/_wall_preconditioner.py)；只有 `wall_cross`
   在同一移位内保留顶点谱权重，用于应用一阶垂直壁耦合。FFT workers 的作用域只在张量求解内。
+  可显式注入 [`WallReducedStokes(grid, ...)`](../solver/mac/wall_stokes.py)：复用同一套 MAC
+  算子与壁面谱块，在切向壁面自由度上求解完整修正，不在 CG 中调用全域变换。
+  最近精确移位可跨阶段复用；默认后端及既有预条件选项不变。
 - 弱不可压约束残差与物理散度分别保存和检查；压力零均值按物理积分定义。自然流出压力
   不沿用封闭域规范。具体矩阵、缓存、残差及可选依赖见各模型文档。
 

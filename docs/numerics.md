@@ -60,6 +60,14 @@ $$
 真实 Schur 算子仍用原来的无滑移速度逆，每个右端独立执行 CG。壁面预条件缓存只保留最近
 一组精确的 $(m,\kappa)$，供同移位的阶段复用；移位改变时更新，$\kappa=0$ 时仍用 Poisson 预条件。
 
+另一种后端是壁面约化求解器：用 `from solver.mac.wall_stokes import WallReducedStokes`，
+将上例的 `backend` 换成 `WallReducedStokes(grid, fft_workers=4)`。它不是压力 Schur
+预条件选项：先将自由滑移 Stokes 在张量谱空间对角化，再对 \(2(n_x+n_y-2)\) 个
+切向壁面自由度求解完整低秩修正，保留所有垂直壁耦合。CG 使用两对平行壁的谱块
+预条件，迭代内直接收缩顶点谱权重，不进行全域变换。最后从修正后的谱载荷恢复
+速度和零均值压力，以原有无滑移 stencil 验证完整动量和散度。
+最近一个精确移位的权重与壁面算子跨阶段复用；零黏性不需要壁面迭代。
+
 `fft_workers` 接受正整数，只设置当前求解范围内的 SciPy FFT 线程；`None` 沿用外部
 `scipy.fft.set_workers` 设置（SciPy 默认单线程）。不修改 BLAS 或 Numba 的线程配置。
 该路径适用于常系数、均匀矩形、齐次无滑移 MAC；不适用于 Channel 或其他边界模型。

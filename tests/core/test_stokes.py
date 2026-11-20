@@ -3,6 +3,7 @@ from solver.mac.grid import MACGrid
 from solver.mac.operators import MACOperators
 from solver.mac.stokes import DirectStokes
 from solver.mac.tensor_stokes import TensorStokes
+from solver.mac.wall_stokes import WallReducedStokes
 
 def test_pressure_gradient_produces_zero_velocity_on_rectangular_grid():
     grid = MACGrid(7, 5, lx=2.0, ly=1.0)
@@ -133,3 +134,21 @@ def test_wall_preconditioners_reduce_shifted_iterations_without_changing_mac_sol
         if mass == 1. and viscosity > 0:
             assert sum(wall.last_iterations) < sum(baseline.last_iterations)
             assert sum(cross.last_iterations) < sum(wall.last_iterations)
+
+
+def test_wall_reduced_matches_direct_across_rectangular_shift_changes() -> None:
+    grid = MACGrid(13, 9, 1.4, .8)
+    ops = MACOperators(grid)
+    direct = DirectStokes(ops)
+    wall = WallReducedStokes(grid, fft_workers=2)
+    source = np.random.default_rng(41).standard_normal((grid.size, 3))
+    rhs = source[:, ::2]
+    original = rhs.copy()
+    for mass, viscosity in ((1., .003), (0., .1), (1., 0.), (1., .003)):
+        for force in (rhs, rhs[:, 1]):
+            expected = direct.solve(force, mass=mass, viscosity=viscosity)
+            actual = wall.solve(force, mass=mass, viscosity=viscosity)
+            np.testing.assert_allclose(actual.velocity, expected.velocity, rtol=0, atol=2e-11)
+            np.testing.assert_allclose(actual.pressure, expected.pressure, rtol=0, atol=2e-11)
+            np.testing.assert_allclose(ops.D @ actual.velocity, 0., rtol=0, atol=1e-10)
+    np.testing.assert_array_equal(rhs, original)

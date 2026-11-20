@@ -21,11 +21,15 @@ def _curl_edges(n: int, h: float) -> Array:
     return np.stack((first, first * (-1.) ** modes))
 
 
-def _wall_blocks(trace: Array, weight: Array, h: float) -> Array:
+def _wall_matrix(trace: Array, weight: Array, h: float) -> Array:
     # The end walls have identical diagonal entries and couple only within a mode.
     blocks = np.einsum('ay,yx,by->xab', trace, weight, trace)
     blocks[:, (0, 1), (0, 1)] += h**2 / 2
-    return np.linalg.inv(blocks)
+    return blocks
+
+
+def _wall_blocks(trace: Array, weight: Array, h: float) -> Array:
+    return np.linalg.inv(_wall_matrix(trace, weight, h))
 
 
 @njit(cache=True)
