@@ -51,6 +51,22 @@ def _cross_action(
     return du, dv
 
 
+@njit(cache=True)
+def _backfill(
+    src: Array, poisson: Array, diagonal: Array, viscosity: float,
+    px: Array, py: Array, u: Array, v: Array,
+) -> None:
+    """Lift both pairs directly into the owned forward DCT buffer."""
+    for j in range(src.shape[0]):
+        y0, y1 = py[0, j], py[1, j]
+        v0, v1 = v[0, j], v[1, j]
+        for i in range(src.shape[1]):
+            lift_u = y0 * u[0, i] + y1 * u[1, i]
+            lift_v = px[0, i] * v0 + px[1, i] * v1
+            correction = (lift_u + lift_v) * poisson[j, i] * viscosity
+            src[j, i] = src[j, i] * diagonal[j, i] + correction
+
+
 class WallPairPreconditioner:
     """Add the no-slip tangential penalty to the free-slip inverse.
 
@@ -114,15 +130,15 @@ class WallPairPreconditioner:
                 du, dv = _cross_action(cross_weight, cx, cy, zu, zv)
                 zu -= np.einsum('iab,bi->ai', u_inv, du)
                 zv -= np.einsum('iab,bi->ai', v_inv, dv)
-            work = np.empty_like(src)
-            work[:, 0] = 0
-            work[:, 1:] = py.T @ (zu * sx)
-            work[1:, :] += (px.T @ (zv * sy)).T
-            work *= poisson
-            work *= viscosity
-            src *= diagonal
-            work += src
-            return idctn(work, type=2, norm='ortho', overwrite_x=True).ravel()
+            # Tangential derivatives have no constant mode. Pad the wall
+            # coefficients, not the full-grid lifts, before the fused pass.
+            u = np.empty_like(px)
+            v = np.empty_like(py)
+            u[:, 0] = v[:, 0] = 0.
+            u[:, 1:] = zu * sx
+            v[:, 1:] = zv * sy
+            _backfill(src, poisson, diagonal, viscosity, px, py, u, v)
+            return idctn(src, type=2, norm='ortho', overwrite_x=True).ravel()
 
         self._shift, self._apply = key, apply
         return apply
