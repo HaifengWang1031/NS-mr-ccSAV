@@ -6,6 +6,7 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator, cg
 
 from ._wall_kernels import full_residuals, recover_modes, wall_traces
+from ._wall_parity import parity_cross_action
 from ._wall_preconditioner import _cross_action, _curl_edges, _pressure_edges, _wall_matrix
 from .grid import Array, MACGrid
 from .stokes import StokesResult
@@ -20,6 +21,7 @@ class WallReducedStokes(TensorStokes):
     """
 
     def __init__(self, grid: MACGrid, *, tolerance: float = 1e-9,
+                 parity: bool = False,
                  krylov_tolerance: float = 1e-12, max_iterations: int = 100,
                  fft_workers: int | None = None) -> None:
         start = perf_counter()
@@ -37,6 +39,7 @@ class WallReducedStokes(TensorStokes):
         np.divide(1., eigen, out=self._poisson, where=eigen != 0)
         self._wall_system: tuple[LinearOperator, LinearOperator] | None = None
         self._shift: tuple[float, float] | None = None
+        self._parity = parity
         self.setup_seconds = perf_counter()-start
 
     def _prepare_shift(self, mass: float, viscosity: float) -> None:
@@ -52,13 +55,15 @@ class WallReducedStokes(TensorStokes):
             vb = _wall_matrix(self._cx, scaled.T, g.hx)
             ui, vi = np.linalg.inv(ub), np.linalg.inv(vb)
             size = 2*(g.nx+g.ny-2)
+            cross_apply = (parity_cross_action(scaled, self._cx, self._cy) if self._parity
+                           else lambda u, v: _cross_action(scaled, self._cx, self._cy, u, v))
 
             def apply(x: Array, u_blocks: Array, v_blocks: Array, cross: bool) -> Array:
                 u, v = self._split_edges(x)
                 a = np.einsum('iab,bi->ai', u_blocks, u)
                 b = np.einsum('iab,bi->ai', v_blocks, v)
                 if cross:
-                    du, dv = _cross_action(scaled, self._cx, self._cy, u, v)
+                    du, dv = cross_apply(u, v)
                     a += du
                     b += dv
                 return np.concatenate((a.ravel(), b.ravel()))

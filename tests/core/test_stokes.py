@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from solver.mac.grid import MACGrid
 from solver.mac.operators import MACOperators
 from solver.mac.stokes import DirectStokes
@@ -136,11 +137,12 @@ def test_wall_preconditioners_reduce_shifted_iterations_without_changing_mac_sol
             assert sum(cross.last_iterations) < sum(wall.last_iterations)
 
 
-def test_wall_reduced_matches_direct_across_rectangular_shift_changes() -> None:
+@pytest.mark.parametrize('parity', [False, True])
+def test_wall_reduced_matches_direct_across_rectangular_shift_changes(parity: bool) -> None:
     grid = MACGrid(13, 9, 1.4, .8)
     ops = MACOperators(grid)
     direct = DirectStokes(ops)
-    wall = WallReducedStokes(grid, fft_workers=2)
+    wall = WallReducedStokes(grid, fft_workers=2, parity=parity)
     source = np.random.default_rng(41).standard_normal((grid.size, 3))
     rhs = source[:, ::2]
     original = rhs.copy()
