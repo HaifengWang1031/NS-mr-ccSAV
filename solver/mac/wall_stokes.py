@@ -6,7 +6,7 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator, cg
 
 from ._wall_kernels import full_residuals, recover_modes, wall_traces
-from ._wall_parity import parity_cross_action
+from ._wall_parity import parity_wall_system
 from ._wall_preconditioner import _cross_action, _curl_edges, _pressure_edges, _wall_matrix
 from .grid import Array, MACGrid
 from .stokes import StokesResult
@@ -50,13 +50,19 @@ class WallReducedStokes(TensorStokes):
         lam = self._pressure_basis.eigenvalues[1:, 1:]
         self._weight = 1 / (lam * (mass + viscosity*lam))
         if viscosity > 0:
-            scaled = viscosity*self._weight
-            ub = _wall_matrix(self._cy, scaled, g.hy)
-            vb = _wall_matrix(self._cx, scaled.T, g.hx)
+            if self._parity:
+                ub, vb, cross_apply = parity_wall_system(
+                    self._weight, viscosity, self._cx, self._cy, g.hx, g.hy,
+                )
+            else:
+                scaled = viscosity*self._weight
+                ub = _wall_matrix(self._cy, scaled, g.hy)
+                vb = _wall_matrix(self._cx, scaled.T, g.hx)
+
+                def cross_apply(u: Array, v: Array) -> tuple[Array, Array]:
+                    return _cross_action(scaled, self._cx, self._cy, u, v)
             ui, vi = np.linalg.inv(ub), np.linalg.inv(vb)
             size = 2*(g.nx+g.ny-2)
-            cross_apply = (parity_cross_action(scaled, self._cx, self._cy) if self._parity
-                           else lambda u, v: _cross_action(scaled, self._cx, self._cy, u, v))
 
             def apply(x: Array, u_blocks: Array, v_blocks: Array, cross: bool) -> Array:
                 u, v = self._split_edges(x)
