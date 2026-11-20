@@ -9,6 +9,8 @@ from .mac.stokes import DirectStokes, StokesBackend, StokesResult
 from .mac.tensor_stokes import TensorStokes
 from .mac.kernels import combine_fields, convection
 from .model import SolveResult
+from .mac._stage_checks import check_stage
+from .mac.wall_stokes import WallReducedStokes
 
 class MACNavierStokes:
     def __init__(self, grid: MACGrid, nu: float, force: Callable[[float], Array] | None = None,
@@ -24,6 +26,14 @@ class MACNavierStokes:
             self.ops = MACOperators(grid)
         self.backend=backend if backend is not None else DirectStokes(self.ops,cache_size)
         self.force=force if force is not None else lambda t: np.zeros(grid.size)
+
+    def fused_stage_check(self, velocity: Array, pressure: Array, rhs: Array,
+                          convection: Array, *, shift: float, dt: float,
+                          response: float) -> tuple[Array, float, float, float] | None:
+        if type(self) is not MACNavierStokes or not isinstance(self.backend, WallReducedStokes):
+            return None
+        return check_stage(self.grid, velocity, pressure, rhs, convection,
+                           shift=shift, dt=dt, response=response)
 
     def nonlinear(self, velocity: Array) -> Array:
         u,v=self.grid.unpack(velocity)

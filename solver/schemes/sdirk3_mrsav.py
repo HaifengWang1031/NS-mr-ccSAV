@@ -24,6 +24,7 @@ class SDIRK3MRSAV:
         stages = []
         nonlinear = [momentum.nonlinear_with_lifting(velocities[0])]
         forces = [momentum.force(state.t+C[j]*dt) for j in range(4)]
+        check_stage = getattr(model, 'fused_stage_check', None)
         for i in range(4):
             convection, force, lifting = known_terms(model, nonlinear, forces, i)
             rhs = model.combine((1., momentum.mass(velocities[-1])), (dt, force),
@@ -47,13 +48,22 @@ class SDIRK3MRSAV:
             pressure = model.combine((1/dt, solved[0].pressure), (-coupling, solved[1].pressure))
             scalar = (1+self.gamma*dt*D[i,i])*r-scalar_rhs + dt*scalar_update.factor*(momentum.pair(convection,velocity)+lifting)
             scalar_residual = abs(scalar)/(1+abs(scalar_rhs)+abs(r))
-            linear_velocity = momentum.linear(velocity)
-            defect = model.combine((1.,momentum.mass(velocity)), (model.nu*dt*D[i,i],linear_velocity),
-                                   (dt,momentum.gradient(pressure)), (-1.,rhs), (dt*coupling,convection))
-            residual = momentum.residual(defect, rhs, convection, dt*abs(coupling))
-            physical_divergence,continuity = stage_divergences(model,velocity)
+            shift = model.nu*dt*D[i,i]
+            checked = None if check_stage is None else check_stage(
+                velocity, pressure, rhs, convection, shift=shift, dt=dt, response=response,
+            )
+            if checked is None:
+                linear_velocity = momentum.linear(velocity)
+                defect = model.combine((1., momentum.mass(velocity)), (shift, linear_velocity),
+                                       (dt, momentum.gradient(pressure)), (-1., rhs), (response, convection))
+                residual = momentum.residual(defect, rhs, convection, abs(response))
+                physical_divergence, continuity = stage_divergences(model, velocity)
+                vmax = model.max_abs(velocity)
+            else:
+                linear_velocity, residual, continuity, vmax = checked
+                physical_divergence = continuity
             if not np.isfinite([residual,scalar_residual,continuity]).all() or residual>1e-8 \
-                    or scalar_residual>1e-8 or continuity>1e-8*(1+model.max_abs(velocity)):
+                    or scalar_residual>1e-8 or continuity>1e-8*(1+vmax):
                 raise RuntimeError(f'SAV stage residuals {residual}, {scalar_residual}, divergence {continuity}')
             velocities.append(velocity)
             linear.append(linear_velocity)
