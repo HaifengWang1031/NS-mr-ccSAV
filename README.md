@@ -40,9 +40,9 @@ lifting/SAV 功，再检查完整阶段方程。无多项式求根或 Newton 迭
 
 ## 环境与首个计算
 
-Python 3.12，依赖由 `uv.lock` 固定。使用 `uv sync --locked` 更新环境；FFT、DCT 和
-DST 统一由必需依赖 pyFFTW 执行。下面只构造公共 module，进行两个零解小步，不依赖研究包、
-不写正式 runs/reports，也不是精度或长期稳定性的验证。
+Python 3.12，依赖由 `uv.lock` 固定。使用 `uv sync --locked` 更新环境。无滑移 MAC
+张量求解使用 `scipy.fft`；周期 Fourier 与 Channel 仍使用必需依赖 pyFFTW。
+下面的两个零解小步不依赖研究包、不写正式 runs/reports，也不是精度或长期稳定性的验证。
 
 ```sh
 uv run --locked python - <<'PY'

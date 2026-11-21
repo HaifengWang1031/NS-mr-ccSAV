@@ -84,9 +84,11 @@ Numba 线程，结束后恢复原线程设置。默认仍为串行；壁面回�
 原型作业 `57213` 中，整步中位数从 12.416 s 降到 10.899 s（12.2%）；
 两组均使用串行谱恢复，该回放不含 I 控制器拒步。
 
-`fft_workers` 接受正整数（默认 1），仅传给该求解器的 pyFFTW DCT/DST 调用，不修改
-外部 FFT、BLAS 或 Numba 的线程设置。
-旧 SciPy 原型的 `set_workers(...)` 不控制当前后端，复测时显式向求解器传入 `fft_workers`。
+`fft_workers` 接受正整数（默认 1），显式传给该求解器的 `scipy.fft` DCT/DST 调用，
+不修改外部 FFT、BLAS 或 Numba 的线程设置。
+超算同节点 ABBA 对照 `57221`（4096²、16 FFT 线程、4 Numba 线程）中，
+仅替换变换实现，整步中位数即由 FFTW 的 25.487 s 降至 SciPy 的 11.160 s；
+该结果不含 I 控制器拒步，不外推到 Fourier 或 Channel。
 该路径适用于常系数、均匀矩形、齐次无滑移 MAC；不适用于 Channel 或其他边界模型。
 性能与容差边界见[验证记录](validation.md#mac-无矩阵张量后端与平行壁面预条件)。
 

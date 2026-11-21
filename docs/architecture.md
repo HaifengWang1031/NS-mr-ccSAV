@@ -171,8 +171,8 @@ SDIRK3-mr-ccSAV 的动量 adapter 成对计算两个响应的 SAV 内积。MHD �
 走串行核。物理散度逆变换后，并行版在同一遍历取绝对值和每场全格点最大值；NaN 仍导致
 检查失败。块/行并行计算，内积按原分量与行顺序归约；频带、有限性与完整残差检查不省略。
 FFT workers 独立设置，R1 自适应来源同时记录 Numba 线程数与显式线程后端设置。
-周期 Fourier、Channel 带状求解和无滑移 MAC 张量／壁面求解的变换统一由必需依赖 pyFFTW
-执行；SciPy 仍负责稀疏／带状线性代数。`FourierSpace` 按变换形状与精度复用本空间的对齐计划；
+周期 Fourier 和 Channel 带状求解的变换由必需依赖 pyFFTW 执行；无滑移 MAC 张量／壁面
+求解的实变换使用 `scipy.fft`。`FourierSpace` 按变换形状与精度复用本空间的对齐计划；
 多维逆变换在私有缓冲区上执行，不破坏调用者谱数组。新运行来源统一记录 pyFFTW 和 FFTW 版本。
 R1 配置只选择 FFT workers，不再选择 FFT 库；历史数据和冻结源码不改。
 
@@ -230,9 +230,8 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   走同一套 `apply_K/D/G` stencils。现有 `TensorStokes(operators)` 保留传入的算子；
   显式访问 `ops.K/D/G` 仍会组装相应稀疏矩阵。`wall_pair` 与固定 $\beta=1$ 的 `wall_cross`
   共享[壁面预条件与最近移位缓存](../solver/mac/_wall_preconditioner.py)；只有 `wall_cross`
-  在同一移位内保留顶点谱权重，用于应用一阶垂直壁耦合。pyFFTW workers 仅传给该求解器
-  的变换调用，不更改全局默认值。
-  两条 MAC 张量路径和壁面预条件共享求解器内的有界实变换计划缓存；DCT/DST 保持正交归一化。
+  在同一移位内保留顶点谱权重，用于应用一阶垂直壁耦合。两条 MAC 张量路径和壁面预条件
+  共享 `scipy.fft` 变换入口；DCT/DST 保持正交归一化，workers 仅作用于各次调用。
   可显式注入 [`WallReducedStokes(grid, ...)`](../solver/mac/wall_stokes.py)：复用同一套 MAC
   算子与壁面谱块，在切向壁面自由度上求解完整修正，不在 CG 中调用全域变换。
   最近精确移位可跨阶段复用；默认后端及既有预条件选项不变。
