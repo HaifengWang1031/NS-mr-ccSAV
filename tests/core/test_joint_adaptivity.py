@@ -4,7 +4,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from solver.adaptivity import IController, PIController, ScalarErrorControl, integrate_adaptive
+from solver.adaptivity import IController, PIController, ScalarAmplitudeControl, ScalarErrorControl, integrate_adaptive
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 from tests.references.ode import DefectScheme, ODEModel, State
 
@@ -59,6 +59,36 @@ def test_scalar_controls_local_defect_not_propagated_old_error():
     assert abs(result.final.r) > scalar.atol
     assert result.attempts[0]['scalar_defect'] == pytest.approx(
         result.final.r-np.exp(-.02)*initial.r)
+
+
+@pytest.mark.parametrize('forced_floor', [False, True])
+def test_scalar_amplitude_rejects_an_endpoint_that_local_defect_would_accept(forced_floor):
+    model = ODEModel()
+    initial = State(0., model.exact(0.), .005)
+    # For h=.1 this gives r_trial=.0125 but a local defect below .01.
+    # Keep the first step nonterminal so the retry has a distinct natural node.
+    accepted = []
+    result = integrate_adaptive(model, DefectScheme(), initial, .11, .1,
+                                controller=IController(atol=1., rtol=0.,
+                                                       min_step=.1 if forced_floor else 1e-10),
+                                min_step_policy='force' if forced_floor else 'fail',
+                                scalar_control=ScalarAmplitudeControl(.01),
+                                on_accept=accepted.append)
+    rejected = result.attempts[0]
+    assert rejected['trial_r'] == pytest.approx(.0125)
+    assert rejected['error_u'] < 1
+    assert rejected['error_r'] == pytest.approx(1.25)
+    assert not rejected['accepted']
+    if forced_floor:
+        assert result.status == 'failed' and result.final.t == 0.
+        assert not accepted
+        return
+    assert result.status == 'complete', result.error
+    retry = result.attempts[1]
+    assert retry['accepted']
+    assert retry['t'] == rejected['t'] == 0.
+    assert retry['step'] < .1
+    assert all(abs(s.r) <= .01 for s in accepted)
 
 
 def test_mrsav_scalar_local_defect_has_quadratic_scaling():

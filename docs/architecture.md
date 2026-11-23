@@ -185,11 +185,12 @@ Banerjee–Pandit R1（本地 `experiments/mhd_r1`）由 `run.py` 拥有论文�
 R1 新开自适应 CLI 默认初始步长 \(10^{-5}\)，固定步长上限可省略；配置用 JSON `null`
 表示无固定上限，仅传给 I 控制器时解释为正无穷。R1 从已计算的端点诊断为共享驱动提供
 `cfl_control`：CFL 超限在接受前拒绝并缩步，下一步用接受节点特征速率限制 I 建议值。
-R1 默认接入共享 `ScalarErrorControl(atol=1e-4, gamma=1)`，记录实际局部缺陷和标量误差；
-SAV 耦合偏差仍是独立的终止门槛。续算要求记录中的数值配置和冻结源码一致。
+R1 新开运行使用 \(\gamma=1000\) 和共享 `ScalarAmplitudeControl(atol=1e-4)`，按试步终点
+的 \(|r|\) 拒步；配置保存 `scalar_control.mode=amplitude`，试步保存 `trial_r` 和归一化幅值。
+旧标量缺陷模式的语义不变。SAV 耦合偏差仍是独立的终止门槛；续算要求数值配置和冻结源码一致。
 `branch` 不等同于 `resume`：从已核验父检查点保留物理态和绝对采样表，新的运行身份绑定
-`parent_checkpoint`，控制器重新起步，步数按段计。新段只记录尚未由父段负责的采样目标；
-因此检查点可以合法持有零行谱/全场映射，直到第一个目标被新节点夹住。
+`parent_checkpoint`，控制器重新起步，步数按段计。父检查点必须满足新 \(|r|\) 界，不将它重置为零。
+新段只记录尚未由父段负责的采样目标；因此检查点可以合法持有零行谱/全场映射，直到第一个目标被新节点夹住。
 
 逆级联实验（本地材料：`../experiments/inverse_cascade/README.md`） 的 config/problem 拥有论文单位、
 定常双场外源和可复现扰动初值；run 通过接受态 observer 抽样谱，不在分析时重新计算流动。
@@ -219,7 +220,7 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
 - [registry.py](../solver/schemes/registry.py) 是格式名称、工厂、阶数、估计器阶数、阶段数
   和根容量的归属。增加格式时修改注册信息，调用方从中取得存储容量，不按名称猜阶数。
 - [integrate.py](../solver/integrate.py) 管理固定/给定步长；[adaptivity](../solver/adaptivity/controller.py)
-  管理 I/PI 接受、拒绝、速度误差与可选标量缺陷控制。[schedule.py](../solver/schedule.py)
+  管理 I/PI 接受、拒绝、速度误差与可选标量局部缺陷或幅值控制。[schedule.py](../solver/schedule.py)
   管理给定序列的累计节点和最近快照节点选择。
 - `Model` 隐藏空间布局。MAC 的交错面、Channel 的重复周期末列、Fourier 的实数输出/
   内部复系数和 FEM 的完整 P2 分量系数不能互相当作相同数组使用。

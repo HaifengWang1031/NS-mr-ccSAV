@@ -91,6 +91,16 @@ class ScalarErrorControl:
 
 
 @dataclass(frozen=True)
+class ScalarAmplitudeControl:
+    """Bound the absolute trial endpoint scalar, not its local defect."""
+    atol: float
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.atol) or self.atol <= 0:
+            raise ValueError('Scalar amplitude tolerance must be finite and positive')
+
+
+@dataclass(frozen=True)
 class AdaptiveContinuation:
     """Natural-node restart data; no accepted PI component is reset on restart."""
     step: float
@@ -131,7 +141,7 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float | No
                        strict_snapshots: bool = False,
                        progress: Callable[[int, float, float], None] | None = None,
                        on_accept: Callable[[Any], None] | None = None,
-                       scalar_control: ScalarErrorControl | None = None,
+                       scalar_control: ScalarErrorControl | ScalarAmplitudeControl | None = None,
                        min_step_policy: Literal['fail', 'force'] = 'fail',
                        retain_history: bool = True,
                        continuation: AdaptiveContinuation | None = None,
@@ -152,6 +162,8 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float | No
     it still passes the same error and stage checks as every other trial.
     With scalar_control, accept max(E_u,E_r)<=1 and take the smaller component
     step proposal. Velocity and scalar use their own orders and PI histories.
+    A scalar amplitude bound is checked even at a forced step floor. Its step
+    factor uses power 2 as a heuristic, not a local error order.
     Optional cfl_control is (positive CFL limit, characteristic rate from diagnostics).
     It rejects h*max(old_rate, trial_rate) above the limit, even at a forced floor,
     and limits the next proposal using the controller safety and accepted rate.
@@ -209,6 +221,7 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float | No
     previous_u = saved_history.previous_u
     previous_r = saved_history.previous_r
     scalar_controller = replace(controller, estimator_order=2)
+    amplitude_control = isinstance(scalar_control, ScalarAmplitudeControl)
     output_index = 0
     boundary_step: float | None = None
     boundary_steps_remaining = 0
@@ -298,13 +311,16 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float | No
             error_u = _error(model, old, high, trial.embedded_velocity, controller, error_norm)
             del old
             error = error_u
-            if scalar_control is not None:
+            if isinstance(scalar_control, ScalarErrorControl):
                 scalar_defect = scalar_control.defect(result.final.r, trial.state.r, step)
                 error_r = abs(scalar_defect)/scalar_control.atol
+            elif scalar_control is not None:
+                error_r = abs(trial.state.r)/scalar_control.atol
+            if scalar_control is not None:
                 error = max(error_u, error_r) if np.isfinite(error_r) else float('inf')
             if not np.isfinite(error):
                 reason = 'nonfinite_error'
-            elif error > 1. and not force_floor:
+            elif error > 1. and (not force_floor or (amplitude_control and error_r > 1.)):
                 reason = 'error_exceeded'
             else:
                 diagnostic = (model.diagnostics(trial.state)
@@ -351,6 +367,8 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float | No
                                 'controller': type(controller).__name__,
                                 'elapsed_seconds': perf_counter()-start-result.observer_wall_seconds,
                                 'cpu_seconds': process_time()-cpu_start-result.observer_cpu_seconds})
+        if amplitude_control:
+            result.attempts[-1]['trial_r'] = float('nan') if trial is None else float(trial.state.r)
         if cfl is not None:
             result.attempts[-1]['cfl'] = cfl
         result.attempted_steps += 1

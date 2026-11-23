@@ -49,7 +49,7 @@ with the same clips. These factors and the PI exponents/floor are configurable.
 The low-level API defaults to `estimator_order=3`; direct SDIRK2 callers must set
 `estimator_order=2` on their controller.
 
-## Optional scalar local-defect control
+## Optional scalar control
 
 Passing `ScalarErrorControl(atol, gamma)` adds
 
@@ -64,6 +64,13 @@ the driver takes the smaller. The default remains velocity-only control.
 Experiment eligibility is local: periodic and Channel expose scalar control for
 `sdirk3_mrsav`; FEM, cylinder and Hele–Shaw accept either adaptive SAV format.
 This defect against `r'=-gamma*r` does not bound accumulated scalar error or `|r|`.
+
+`ScalarAmplitudeControl(atol)` uses `E_r = abs(r_trial)/atol` instead. It bounds
+accepted trial endpoint amplitudes, not stage values or an error against the
+damped scalar equation. A trial above the bound is rejected even at a forced
+step floor. The scalar step factor still uses power 2 as a heuristic, not as
+an error-order claim. Attempts record signed `trial_r` in this mode and leave
+`scalar_defect` unset (`NaN` in memory).
 
 ## Acceptance, rejection and output nodes
 
@@ -103,8 +110,8 @@ On pause, only requests up to the last accepted time are emitted. Pass later
 requests to the resumed invocation.
 
 Explicit `min_step_policy='force'` clamps ordinary proposals to `min_step` and
-permits a finite over-tolerance trial exactly at that floor to be accepted. Stage
-failures, nonfinite states/errors and invalid diagnostics still fail; terminal
+permits a finite over-tolerance field error or scalar local defect exactly at that floor.
+Stage failures, nonfinite states/errors and invalid diagnostics still fail; terminal
 alignment steps shorter than the floor retain the error check. Attempts preserve
 the original error and acceptance decision. This option does not establish that
 the requested local tolerance is met, and experiment exposure is configuration-specific.
