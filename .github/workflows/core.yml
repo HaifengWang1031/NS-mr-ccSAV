@@ -25,11 +25,11 @@
           "with": {"persist-credentials": false}
         },
         {
-          "name": "Set up uv and Python 3.12",
+          "name": "Set up uv and project Python",
           "uses": "astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff",
           "with": {
             "version": "0.12.18",
-            "python-version": "3.12",
+            "python-version": "3.14",
             "enable-cache": true,
             "cache-dependency-glob": "uv.lock"
           }

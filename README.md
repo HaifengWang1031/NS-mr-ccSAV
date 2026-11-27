@@ -40,7 +40,8 @@ lifting/SAV 功，再检查完整阶段方程。无多项式求根或 Newton 迭
 
 ## 环境与首个计算
 
-Python 3.12，依赖由 `uv.lock` 固定。使用 `uv sync --locked` 更新环境。无滑移 MAC
+Python 3.14，依赖由 `uv.lock` 固定。使用 `uv sync --locked` 更新环境。已有 Python 3.12
+运行继续使用各自的环境和冻结源码；不要在运行中的任务所用 `.venv` 上同步。无滑移 MAC
 张量求解使用 `scipy.fft`；周期 Fourier 与 Channel 仍使用必需依赖 pyFFTW。
 下面的两个零解小步不依赖研究包、不写正式 runs/reports，也不是精度或长期稳定性的验证。
 

@@ -2,6 +2,22 @@
 
 # 正式验收记录
 
+## Python 3.14 默认环境迁移
+
+macOS arm64 独立环境使用 CPython 3.14.10。`uv.lock` 重新解析了 3.14 的 wheel 和条件依赖，
+77 个已锁定包的版本全部不变。锁定同步和 `uv pip check` 确认了 65 个本机安装包兼容；
+公开 mypy 通过 88 个源文件。66 个聚焦用例覆盖 MAC 直接/张量求解、固定/自适应格式、
+Fourier MHD、FEM/METIS、HDF5 记录、只读后处理 CLI 和 CI 配置。
+
+另用留存的 Python 3.12 生成一份临时非零 MAC 记录，由 3.14 公共 reader 读取：
+配置、快照时间、SAV 标量和记录文件 SHA-256 保持不变。Gmsh 实际生成二维网格，
+notebook 依赖可导入。用系统 PETSc/Open MPI 编译的独立 3.14 `petsc4py` 通过 7 项
+混合方程和 SAV 阶段测试；这不改变既有 `.venv-fem-mg` 或默认安装范围。
+
+Linux x86_64（含可选 MKL/PARDISO）只通过 wheel 安装计划检查，没有执行 Linux 数值作业、
+托管 CI 或完整测试套件。不验证历史检查点可切换解释器继续计算。主工作区在 R1 作业结束后
+切换；旧环境和配置保留作回退，历史运行记录、冻结源码和单独的 `.venv-fem-mg` 不改写。
+
 ## MAC 壁面约化 Stokes 后端
 
 超算作业 `56552`，Xeon 6966P-C、1024²、16 个 FFT 线程：壁面约化原型与

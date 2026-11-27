@@ -30,4 +30,4 @@ def test_ci_runs_locked_public_checks_without_suppressing_failures():
     assert actions[0]['uses'].startswith('actions/checkout@')
     assert actions[0]['with']['persist-credentials'] is False
     assert actions[1]['uses'].startswith('astral-sh/setup-uv@')
-    assert actions[1]['with']['python-version'] == '3.12'
+    assert actions[1]['with']['python-version'] == (PROJECT/'.python-version').read_text().strip()

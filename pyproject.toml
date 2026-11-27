@@ -1,7 +1,7 @@
 [project]
 name = "mac-mr-sav-rk"
 version = "0.1.0"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.14,<3.15"
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
@@ -32,7 +32,7 @@ notebook = ["ipykernel>=6.29", "nbclient>=0.10", "nbformat>=5.10"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.14"
 ignore_missing_imports = true
 check_untyped_defs = true
 files = ["solver", "run_support", "postprocess", "tools/__init__.py", "tools/plot_speed_snapshots.py", "tools/worktree_check.py", "tests/references", "tests/core_distribution.py", "tests/core_requirements.py"]

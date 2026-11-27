@@ -36,6 +36,8 @@ The user accepted the first three retrospective recommendations:
    `tests.core_distribution`, without narrowing discovery or ignoring failures.
    Workflow configuration is validated locally; hosted execution and branch
    protection are not claimed or configured by this change.
+   The runtime migration changes the project and CI pin to Python 3.14; the three checks,
+   test discovery and failure handling remain unchanged. Saved run provenance is not rewritten.
 2. Keep a small, authoritative machine-readable index of required core regression
    functions. Both isolated collection and execution must fail if an indexed
    function is absent or moved to tasks. Parameterized node variants count toward

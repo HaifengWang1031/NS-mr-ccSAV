@@ -495,7 +495,7 @@ core_distribution，不因为已有collect-only测试就省掉真实隔离执行
 
 ## CI与只读工作区预检
 
-[core.yml](../.github/workflows/core.yml)在PR、main推送和手动触发时用Python3.12与锁定dev
+[core.yml](../.github/workflows/core.yml)在PR、main推送和手动触发时用Python 3.14与锁定dev
 依赖运行既有三项检查，pytest以-ra列出skip。Actions固定提交、contents只读，不保留checkout
 凭据，不设置容错继续或修改远端保护。配置采用合法YAML的JSON语法，便于stdlib做配置契约
 测试而不增加依赖。当前本地只验证配置与同等命令；托管安装/执行及必需检查设置另行验收。
