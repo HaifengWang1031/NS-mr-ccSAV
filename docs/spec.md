@@ -20,6 +20,12 @@ or step-doubling estimator. The five current spatial Models are no-slip MAC,
 Legendre, doubly periodic Fourier, Channel MAC, and Taylor–Hood P2/P1 FEM.
 Experiment-specific choices can be narrower than the common solver API.
 
+The optional `solver_gpu.mac.CudaMAC` is an execution of the same homogeneous
+no-slip rectangular MAC model, not a new space or time scheme. Its initial
+qualification is single-device CUDA FP64, constant face force, shared
+`SDIRK3MRSAV` with fixed/prescribed steps or joint I adaptivity, and explicit
+state and stage-pressure export. See [ADR 0003](adr/0003-gpu-resident-mac.md).
+
 See the [current capability table](../README.md#当前算法与支持范围),
 [architecture](architecture.md), [registry](../solver/schemes/registry.py), and
 [adaptive rules](../solver/adaptivity/README.md). The dated decisions below retain

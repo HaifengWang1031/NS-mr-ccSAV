@@ -1,8 +1,8 @@
 """Accepted state and stage diagnostics; schemes do not mutate their input."""
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 from .mac.grid import Array
-from .model import Model
+from .model import EvolutionModel, Model
 
 @dataclass(frozen=True)
 class State:
@@ -13,7 +13,7 @@ class State:
 
 @dataclass
 class Stage:
-    pressure: Array
+    pressure: Any
     residual: float
     divergence_inf: float
     r: float = 0.0
@@ -37,18 +37,20 @@ def stage_diagnostics(stage: Stage) -> dict[str, Any]:
 
 @dataclass
 class Trial:
-    state: State
+    state: Any
     stages: list[Stage]
     embedded_velocity: Any | None = None
 
 @dataclass
 class History:
     """Only the most recent accepted state is needed by these one-step schemes."""
-    state: State
+    state: Any
     accepted_steps: int = 0
 
-class Scheme(Protocol):
+_ModelT = TypeVar('_ModelT', bound=EvolutionModel, contravariant=True, default=Model)
+
+
+class Scheme(Protocol[_ModelT]):
     name: str
-    # `state` is Any rather than State because the distributed realisation carries its
-    # own state type; the schemes treat it as opaque and hand it back to the model.
-    def step(self, model: Model, state: Any, dt: float) -> Trial: ...
+
+    def step(self, model: _ModelT, state: Any, dt: float) -> Trial: ...

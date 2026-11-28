@@ -2,22 +2,25 @@
 from dataclasses import dataclass, field
 from time import perf_counter, process_time
 from collections.abc import Callable
+from typing import Any, TypeVar
 import numpy as np
-from .core import State, Stage, Scheme, History, stage_diagnostics
+from .core import Stage, Scheme, History, stage_diagnostics
 from .mac.grid import Array
-from .model import Model
+from .model import EvolutionModel, _finite_velocity
 from .schedule import schedule_nodes, nearest_node_indices
+
+_ModelT = TypeVar('_ModelT', bound=EvolutionModel)
 
 @dataclass
 class Result:
-    final: State
+    final: Any
     times: list[float]
     diagnostics: list[dict[str,float]]
     stages: list[list[dict]] = field(default_factory=list)
     final_stages: list[Stage] = field(default_factory=list)
     snapshot_requests: list[float] = field(default_factory=list)
     snapshot_times: list[float] = field(default_factory=list)
-    snapshots: list[State] = field(default_factory=list)
+    snapshots: list[Any] = field(default_factory=list)
     status: str = 'complete'
     error: str = ''
     seconds: float = 0.
@@ -44,10 +47,10 @@ def step_sizes(T: float, *, dt: float | None = None, steps: list[float] | None =
     return np.r_[np.full(count,dt),T-count*dt]
 
 
-def integrate(model: Model, scheme: Scheme, initial: State, steps: list[float] | Array,
+def integrate(model: _ModelT, scheme: Scheme[_ModelT], initial: Any, steps: list[float] | Array,
               snapshots: list[float] | None = None,
               progress: Callable[[int, float, float], None] | None = None, *,
-              on_accept: Callable[[State], None] | None = None) -> Result:
+              on_accept: Callable[[Any], None] | None = None) -> Result:
     sequence=np.asarray(steps,dtype=float)
     if sequence.ndim!=1 or sequence.size==0 or np.any(sequence<=0) or not np.isfinite(sequence).all():
         raise ValueError('Invalid step sequence')
@@ -56,7 +59,7 @@ def integrate(model: Model, scheme: Scheme, initial: State, steps: list[float] |
     if any(not np.isfinite(t) or t<initial.t or t>nodes[-1]+1e-12 for t in requests):
         raise ValueError('Snapshot time outside integration interval')
     indices = nearest_node_indices(nodes, requests)
-    kept: dict[int,State]={}
+    kept: dict[int,Any]={}
     if 0 in indices: kept[0]=initial
     history=History(initial)
     result=Result(initial,[initial.t],[model.diagnostics(initial)])
@@ -64,7 +67,7 @@ def integrate(model: Model, scheme: Scheme, initial: State, steps: list[float] |
     for k,dt in enumerate(sequence):
         try:
             trial=scheme.step(model,history.state,float(dt))
-            if not np.isfinite(model.vector(trial.state)).all() or not np.isfinite(trial.state.r):
+            if not _finite_velocity(model, model.vector(trial.state)) or not np.isfinite(trial.state.r):
                 raise FloatingPointError('Nonfinite trial state')
             diagnostic=model.diagnostics(trial.state)
             if not all(np.isfinite(v) for v in diagnostic.values()): raise FloatingPointError('Nonfinite diagnostic')

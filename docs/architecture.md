@@ -8,8 +8,8 @@
 
 ## 核心检出与完整本地工作区
 
-当前Git文件树保留solver/run_support/postprocess、核心测试/参照、公共CLI及必要文档，
-另有仓库级CI、tests/checks及只读开发侧预检。experiments、tests/tasks、五个计算工具和五份研究资料按获批清单保持本机
+当前 Git 文件树保留 solver/solver_gpu/run_support/postprocess、核心及可选 CUDA 回归、
+参照、公共 CLI 和文档，另有 CI、tests/checks 及只读预检。experiments、tests/tasks、五个计算工具和五份研究资料按获批清单保持本机
 原路径、仅退出 Git 跟踪；本文件下文的专属研究归属仍有效，但均为可选本地 module，
 不保证干净检出存在。研究路径/报告以“本地材料”标注，不作为公共 interface 的依赖。
 
@@ -29,6 +29,7 @@
 | 时间格式、阶段和标量校正 | [schemes](../solver/schemes/registry.py)、[Model 协议](../solver/model.py)、[数值说明](numerics.md) | 六种格式共用空间离散模型接缝，不在格式中复制 FEM/MAC 专属公式 |
 | 动量表示或 FEM 对流/SAV 功 | [共同动量 adapter](../solver/momentum.py)、[FEM 弱载荷 adapter](../solver/fem/momentum.py)、下文 FEM 章节 | 物理装配和表示转换分别维护；完整残差与约束检查保留 |
 | MAC 移位 Stokes 后端与线程配置 | [MACOperators](../solver/mac/operators.py)、[TensorStokes](../solver/mac/tensor_stokes.py)、[数值说明](numerics.md#空间算子与-stokes-求解) | 稀疏直接仍是模型默认；预条件与线程不改变真实 Schur 算子或完整约束 |
+| CUDA 驻留 MAC | [CudaMAC](../solver_gpu/mac/model.py)、[ADR 0003](adr/0003-gpu-resident-mac.md) | 可选 CUDA 依赖、显式全场传输、仅三阶 SAV 设备接口；不改变 CPU 默认路径 |
 | I/PI 配置与序列化 | [公共控制器](../solver/adaptivity/__init__.py)；`experiments/controllers.py` 为本地配置 adapter | 实验默认值与启用策略留在本地实验配置中 |
 | 运行身份、保存、复用、完成状态 | [run_support/records.py](../run_support/records.py)、[source.py](../run_support/source.py)、下文记录章节 | 显式来源范围；旧可选键、失败前缀、专属表示校验保留 |
 | 网格、布局、压力标签、读取重建 | 各实验 `records.py` / `representation.py` / `reconstruct.py` | 读取实际保存网格；区分阶段乘子与瞬时半离散压力 |
@@ -243,6 +244,24 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   [`_velocity_bands.py`](../solver/spectral/_velocity_bands.py)，数值接受仍归属 `TensorStokes`。
 - 弱不可压约束残差与物理散度分别保存和检查；压力零均值按物理积分定义。自然流出压力
   不沿用封闭域规范。具体矩阵、缓存、残差及可选依赖见各模型文档。
+- `solver_gpu/mac/` 只依赖共享求解器，不被其反向导入。`CudaMAC` 拥有设备状态、
+  定常面外力和显式导入/导出；`_stage_ops.py` 执行双右端、驻留标量、检查与试步摘要。
+  `SDIRK3MRSAV` 仍拥有唯一阶段循环、嵌入解和冻结因子公式。阶段场、嵌入场和 SAV
+  校正留在设备；CPU 运行共享 I 控制器。`EvolutionModel` 只描述推进器用到的状态/场操作，
+  CPU `Model` 的空间运算接口不变。GPU 基准显式纳入 `solver_gpu/` 到来源；CPU 来源目录
+  不新增它。历史记录不回写；新 `pyproject.toml` 和 `uv.lock` 仍正常进入各自的新来源。
+  CUDA Stokes 保留最近一次精确移位并原位填充谱权重；壁面右端直接按反射奇偶收缩，
+  不生成全场旋度中间量。DCT/DST 分块限制单次 FFT 操作数大小，正/逆变换共用
+  打包速度结果；阶段合成用完双右端响应即释放，接受态与各阶段压力仍独立保留。
+  第四阶段的打包右端完成后释放早期 Laplacian 和对流场；嵌入组合按共享系数与
+  原累加顺序复用第一阶段速度。压力恢复从两个一维轴谱算 Poisson 倒数，不保留二维表。
+  设备接受态仅缓存规约后的诊断量，不保留全场 Laplacian。初值和终点需要重新诊断时，
+  不构造占位压力和右端；SAV 和自适应点积使用 cuBLAS FP64，结果留在设备，
+  不构造全场乘积；调用后恢复共享句柄的指针模式和流。
+  `solver_gpu.mac.HostHistory` 是可选 `on_advance` 观察器：
+  最新接受步的阶段压力转为 NumPy，每隔指定接受步保存一份主机速度快照，环形缓冲
+  按容量淘汰旧帧。使用时以 `retain_history=False` 限定标量历史，并不传 GPU `snapshots`；
+  求解状态仍在设备，拒步不进入快照。观察器不落盘，不负责进程退出后的续算。
 
 共同推进器保留当前状态、每步标量诊断、最后接受步的阶段压力及指定快照，不默认保存
 每一步全场。诊断、阶段和根历史随步数增长。快照保存请求与实际时刻；最近节点同距时

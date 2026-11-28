@@ -19,6 +19,8 @@ Two deliberate typing choices:
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
+import numpy as np
+
 
 def stage_divergences(model: Any, velocity: Any) -> tuple[float, float]:
     combined = getattr(model, "stage_divergences", None)
@@ -36,11 +38,8 @@ class SolveResult(Protocol):
     residual: float
     divergence_inf: float
 
-class Model(Protocol):
-    """Everything the schemes and the drivers require of a discretisation."""
-
-    nu: float
-    force: Callable[[float], Any]
+class EvolutionModel(Protocol):
+    """Opaque state and field operations needed by the time drivers."""
 
     def vector(self, state: Any) -> Any:
         """Pack a state into the model's velocity representation."""
@@ -48,22 +47,36 @@ class Model(Protocol):
     def state(self, t: float, velocity: Any, r: float = 0.) -> Any:
         """Build a state at time `t` from a velocity and the scalar r."""
 
-    def nonlinear(self, velocity: Any) -> Any:
-        """Convective term N(v) on the model's velocity representation."""
-
-    def nonlinear_with_lifting(self, velocity: Any) -> tuple[Any, float]:
-        """Return convection and its weak pairing with the fixed boundary lifting.
-
-        Zero scalar for models without an explicit lifting. SAV combines this scalar
-        with the same stage weights as convection, then adds it to <B,stage velocity>.
-        """
-
     def combine(self, *terms: tuple[float, Any]) -> Any:
         """Sum of scalar*field pairs, accumulated in the order given.
 
         Works for any field the model carries (packed velocity or pressure), so a
         stage can build its right-hand side without knowing the vector type.
         """
+
+    def inner(self, left: Any, right: Any) -> float:
+        """Velocity-space inner product, including the cell-area weight."""
+
+    def diagnostics(self, state: Any) -> dict[str, float]:
+        """Kinetic energy, modified energy, divergence, H1 seminorm and r."""
+
+
+def _finite_velocity(model: EvolutionModel, velocity: Any) -> bool:
+    check = getattr(model, '_finite_velocity', None)
+    return bool(np.isfinite(velocity).all()) if check is None else bool(check(velocity))
+
+
+class Model(EvolutionModel, Protocol):
+    """The full spatial model used by the general-purpose stage operations."""
+
+    nu: float
+    force: Callable[[float], Any]
+
+    def nonlinear(self, velocity: Any) -> Any:
+        """Convective term N(v) on the model's velocity representation."""
+
+    def nonlinear_with_lifting(self, velocity: Any) -> tuple[Any, float]:
+        """Return convection and its weak pairing with the fixed boundary lifting."""
 
     def apply_K(self, velocity: Any) -> Any:
         """Positive linear dissipation operator; negative Laplacian in NS models."""
@@ -79,9 +92,6 @@ class Model(Protocol):
 
     def stage_divergences(self, velocity: Any) -> tuple[float, float]:
         """Physical divergence and algebraic continuity residual for one stage."""
-
-    def inner(self, left: Any, right: Any) -> float:
-        """Velocity-space inner product, including the cell-area weight."""
 
     def max_abs(self, field: Any) -> float:
         """Infinity norm, used by the stage residual and divergence checks."""
@@ -101,9 +111,6 @@ class Model(Protocol):
               candidates: Sequence[float] = (), root_residuals: Sequence[float] = (),
               scalar_residual: float = 0., *, continuity_residual: float = float("nan")) -> Any:
         """Build a stage record, taking ownership of any payload the model allocated."""
-
-    def diagnostics(self, state: Any) -> dict[str, float]:
-        """Kinetic energy, modified energy, divergence, H1 seminorm and r."""
 
 
 if TYPE_CHECKING:

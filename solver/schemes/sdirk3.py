@@ -2,7 +2,7 @@
 from typing import Any
 import numpy as np
 from ..core import Trial
-from ..model import Model, stage_divergences
+from ..model import EvolutionModel, Model, stage_divergences
 from ..momentum import Momentum, stage_momentum
 
 D = np.array([[1/4, 0, 0, 0], [3/10, 1/4, 0, 0],
@@ -11,20 +11,27 @@ DHAT = np.array([[1/4, 0, 0, 0], [-33/50, 121/100, 0, 0],
                  [239/400, -71/100, 5/16, 0],
                  [-1/48, -17/66, 235/528, -1/6]])
 C = np.array([0., 1/4, 4/5, 1., 1.])
+_EMBEDDED_WEIGHTS = (2/3, -128/99, 50/33, 1/9)
 
 
-def embedded_velocity(model: Model, velocities: list[Any]) -> Any:
+def embedded_velocity(model: EvolutionModel, velocities: list[Any]) -> Any:
     """Second-order stage combination; velocities are the node and four stages."""
-    return model.combine((2/3, velocities[0]), (-128/99, velocities[1]),
-                         (50/33, velocities[2]), (1/9, velocities[3]))
+    w0, w1, w2, w3 = _EMBEDDED_WEIGHTS
+    return model.combine((w0, velocities[0]), (w1, velocities[1]), (w2, velocities[2]), (w3, velocities[3]))
+
+
+def _convection_terms(weights: np.ndarray, nonlinear: list[tuple[Any, float]]) -> tuple[list[tuple[float, Any]], float]:
+    pairs = [(weight, load) for weight, (load, _) in zip(weights, nonlinear)]
+    work = float(sum(weight*value for weight, (_, value) in zip(weights, nonlinear)))
+    return pairs, work
 
 
 def known_terms(momentum: Momentum, nonlinear: list[tuple[Any, float]], forces: list[Any],
                 i: int, dt: float) -> tuple[Any, tuple[float, Any], float]:
     """Incremental explicit force/convection and lifting pairing for stage i (0-based)."""
     weights = DHAT[i, :i+1]
-    convection = momentum.model.combine(*[(weight, load) for weight, (load, _) in zip(weights, nonlinear)])
-    lifting_work = float(sum(weight*work for weight, (_, work) in zip(weights, nonlinear)))
+    terms, lifting_work = _convection_terms(weights, nonlinear)
+    convection = momentum.model.combine(*terms)
     force = momentum.force_term(weights, forces[:i+1], dt)
     return convection, force, lifting_work
 

@@ -67,6 +67,30 @@ PY
 作为 `MACNavierStokes(..., backend=...)` 的线性后端，无需组装稀疏矩阵。
 若更看重内存，可选 `wall_pair`；见[配置与适用范围](docs/numerics.md#空间算子与-stokes-求解)。
 
+### 可选 CUDA MAC
+
+`solver_gpu.mac.CudaMAC` 支持单卡 CUDA FP64、齐次无滑移矩形 MAC、定常面外力和共享
+`SDIRK3MRSAV`（固定/给定步长或联合 I 自适应）。需要可用的 NVIDIA 驱动；在 Linux
+x86-64 / WSL2 的独立环境执行 `uv sync --locked --extra gpu`。普通 CPU 环境不需要 CUDA。
+
+```python
+from solver.integrate import integrate
+from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
+from solver_gpu.mac import CudaMAC
+
+model = CudaMAC(grid, nu=.01)  # force= 可传入 MACGrid.pack 顺序的定常 NumPy 向量
+device_initial = model.upload_state(initial)
+result = integrate(model, SDIRK3MRSAV(), device_initial, [.001])
+assert result.status == 'complete', result.error
+final = model.download_state(result.final)
+stage_pressure = model.download_stage_pressure(result.final_stages[-1])
+```
+
+`grid` 和 `initial` 可沿用上面的 MAC 网格和主机 `State`。联合 I 自适应用同一个
+`integrate_adaptive`、`IController` 与 `ScalarErrorControl`；仅在显式调用导出方法时下载全场。
+阶段压力是阶段增量乘子。首批不接入生产快照、检查点或续算，CUDA 不可用时不回退 CPU。
+真实 CUDA 回归：`uv run --locked --extra gpu python -m pytest -q tests/gpu`。
+
 保存与完整性 interface 见 [run_support](run_support/README.md)。已有完整 MAC 保存记录可
 用公共只读命令分析，不生成新计算：
 
@@ -81,9 +105,11 @@ uv run --locked python -m postprocess.snapshots --run /path/to/run --fields spee
 
 ```text
 solver/                 格式、Model、五类离散、完整线性求解及自适应
+solver_gpu/             可选 CUDA 驻留 MAC；不拥有时间格式与持久化
 run_support/            公共记录、身份、校验和显式/历史来源策略
 postprocess/            保存 MAC 场、图/排版、诊断及快照报告/CLI
 tests/core/             算子、阶段、推进、约束、记录与公共后处理回归
+tests/gpu/              真正使用 CUDA 时的 MAC 正确性回归
 tests/references/       测试私有的已知 ODE/PDE/独立离散参照
 tests/checks/           CI、核心必需机制门槛与只读工作区CLI回归
 tests/core_distribution.py  无研究包的完整核心回归入口

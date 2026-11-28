@@ -3,13 +3,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from time import perf_counter, process_time
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 import numpy as np
 
 from ..core import Scheme, stage_diagnostics
 from ..integrate import Result
-from ..model import Model
+from ..model import EvolutionModel, _finite_velocity
+
+_ModelT = TypeVar('_ModelT', bound=EvolutionModel)
 
 
 @dataclass(frozen=True)
@@ -120,7 +122,7 @@ class AdaptiveResult(Result):
     continuation: AdaptiveContinuation | None = None
 
 
-def _error(model: Model, old: Any, high: Any, low: Any, controller: IController,
+def _error(model: EvolutionModel, old: Any, high: Any, low: Any, controller: IController,
            error_norm: Callable[[Any], float] | None) -> float:
     difference = model.combine((1., high), (-1., low))
     squared = (error_norm(difference)**2 if error_norm is not None else
@@ -134,7 +136,7 @@ def _error(model: Model, old: Any, high: Any, low: Any, controller: IController,
     return float(np.sqrt(squared) / scale)
 
 
-def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float | None, initial_step: float,
+def integrate_adaptive(model: _ModelT, scheme: Scheme[_ModelT], initial: Any, T: float | None, initial_step: float,
                        *, controller: IController = IController(),
                        snapshots: list[float] | None = None,
                        error_norm: Callable[[Any], float] | None = None,
@@ -303,8 +305,8 @@ def integrate_adaptive(model: Model, scheme: Scheme, initial: Any, T: float | No
             high = model.vector(trial.state)
             if terminal_step:
                 trial.state = model.state(end, high, trial.state.r)
-            if not np.isfinite(high).all() or not np.isfinite(trial.embedded_velocity).all() \
-                    or not np.isfinite(trial.state.r):
+            if (not _finite_velocity(model, high) or not _finite_velocity(model, trial.embedded_velocity)
+                    or not np.isfinite(trial.state.r)):
                 raise FloatingPointError('Nonfinite trial state')
             if step_from_vector is None:
                 old = model.vector(result.final)

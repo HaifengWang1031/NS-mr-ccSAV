@@ -15,6 +15,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+gpu = [
+    "cupy-cuda12x==14.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cublas-cu12==12.9.3.13; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cuda-nvrtc-cu12==12.9.86; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cuda-runtime-cu12==12.9.79; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cufft-cu12==11.4.1.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 pardiso = [
     "pypardiso==0.4.7; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "mkl==2026.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
@@ -35,4 +42,4 @@ testpaths = ["tests"]
 python_version = "3.14"
 ignore_missing_imports = true
 check_untyped_defs = true
-files = ["solver", "run_support", "postprocess", "tools/__init__.py", "tools/plot_speed_snapshots.py", "tools/worktree_check.py", "tests/references", "tests/core_distribution.py", "tests/core_requirements.py"]
+files = ["solver", "solver_gpu", "run_support", "postprocess", "tools/__init__.py", "tools/plot_speed_snapshots.py", "tools/worktree_check.py", "tests/references", "tests/core_distribution.py", "tests/core_requirements.py"]
