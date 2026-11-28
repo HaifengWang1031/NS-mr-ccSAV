@@ -37,13 +37,14 @@ or production evidence applies only to the stated configurations and dates.
 The user accepted the first three retrospective recommendations:
 
 1. Add a read-only-permission GitHub Actions job for pull requests, main pushes
-   and manual dispatch. Use Python 3.12 and locked dev dependencies; run the
-   existing default mypy, whole-tree pytest (with skip reporting) and actual
+   and manual dispatch. Use the version pinned in [`.python-version`](../.python-version)
+   and locked dev dependencies; run the existing default mypy, whole-tree pytest
+   (with skip reporting) and actual
    `tests.core_distribution`, without narrowing discovery or ignoring failures.
    Workflow configuration is validated locally; hosted execution and branch
    protection are not claimed or configured by this change.
-   The runtime migration changes the project and CI pin to Python 3.14; the three checks,
-   test discovery and failure handling remain unchanged. Saved run provenance is not rewritten.
+   The migration from Python 3.12 to 3.14 left the three checks, test discovery
+   and failure handling unchanged. Saved run provenance was not rewritten.
 2. Keep a small, authoritative machine-readable index of required core regression
    functions. Both isolated collection and execution must fail if an indexed
    function is absent or moved to tasks. Parameterized node variants count toward
