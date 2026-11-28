@@ -10,14 +10,19 @@ from solver.spectral.assembly import Space
 from solver.spectral.lifting import LidLifting
 from solver.spectral.model import SpectralModel
 from solver.spectral.stokes import SpectralStokes
+from solver.spectral import tensor_stokes
 from solver.spectral.tensor_stokes import TensorStokes
 
 
+@pytest.mark.parametrize('size', [1, 8, 9])
 @pytest.mark.parametrize('mass,viscosity', [(1., 0.), (1., 1e-6), (1., .2), (0., .1)])
-def test_tensor_stokes_recovers_known_velocity_pressure_and_constraint(mass, viscosity):
-    solver = TensorStokes(Space(8, 1.3, .8), tolerance=1e-11, krylov_tolerance=1e-13)
+def test_tensor_stokes_recovers_known_velocity_pressure_and_constraint(mass, viscosity, size, monkeypatch):
+    if size == 9:
+        monkeypatch.setattr(tensor_stokes, '_PARITY_MIN_SIZE', size)
+        monkeypatch.setattr(tensor_stokes, '_BANDED_VELOCITY_MIN_SIZE', size)
+    solver = TensorStokes(Space(size, 1.3, .8), tolerance=1e-11, krylov_tolerance=1e-13)
     random = np.random.default_rng(59)
-    u, v, p = random.normal(size=(3, 64))
+    u, v, p = random.normal(size=(3, size**2))
     p[0] = 0.
     h = mass*solver.mass+viscosity*solver.stiffness
     fx, fy = h @ u-solver.divergence_x.T @ p, h @ v-solver.divergence_y.T @ p
@@ -26,7 +31,52 @@ def test_tensor_stokes_recovers_known_velocity_pressure_and_constraint(mass, vis
     np.testing.assert_allclose(solution.velocity_x.ravel(), u, atol=2e-11)
     np.testing.assert_allclose(solution.velocity_y.ravel(), v, atol=2e-11)
     np.testing.assert_allclose(solution.pressure.ravel(), p, atol=2e-11)
-    assert solver.factorizations == 0 and solver.total_iterations > 0
+    assert solver.factorizations == 0
+
+
+def test_tensor_recovers_batched_mixed_parity_modes_on_odd_rectangle():
+    # Unequal parity block sizes, nonzero continuity in both columns, all four sectors.
+    n = 129
+    solver = TensorStokes(Space(n, 1.3, .8), krylov_tolerance=1e-13)
+    indices = np.array([0, 1, 2, n-2, n-1])
+    exact = np.zeros((2, 3, n, n))
+    exact[:, :, indices[:, None], indices] = np.random.default_rng(84).normal(size=(2, 3, 5, 5))*.01
+    exact[:, 2, 0, 0] = 0.
+    u, v, p = exact.reshape(2, 3, -1).transpose(1, 2, 0)
+    shift = 3e-5
+    h = solver.mass+shift*solver.stiffness
+    fx, fy = h @ u-solver.divergence_x.T @ p, h @ v-solver.divergence_y.T @ p
+    continuity = solver.divergence_x @ u+solver.divergence_y @ v
+    results = solver.solve_columns(fx.T, fy.T, mass=1., viscosity=shift, continuities=continuity.T)
+    for result, fields in zip(results, exact):
+        np.testing.assert_allclose(result.velocity_x, fields[0], rtol=1e-8, atol=2e-9)
+        np.testing.assert_allclose(result.velocity_y, fields[1], rtol=1e-8, atol=2e-9)
+        np.testing.assert_allclose(result.pressure, fields[2], rtol=1e-8, atol=2e-9)
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+@pytest.mark.parametrize('coarse_failure', [False, True])
+def test_coarse_pressure_prediction_keeps_full_resolution_solution(monkeypatch, coarse_failure, mixed):
+    # Exercise the coarse route cheaply on a rectangular odd grid.
+    monkeypatch.setattr(tensor_stokes, '_COARSE_MIN_SIZE', 129)
+    monkeypatch.setattr(tensor_stokes, '_COARSE_SIZE', 24)
+    if mixed:
+        monkeypatch.setattr(tensor_stokes, '_MIXED_MIN_SIZE', 129)
+        monkeypatch.setattr(tensor_stokes, '_BANDED_VELOCITY_MIN_SIZE', 129)
+    if coarse_failure:
+        def failed_factor(_matrix):
+            raise RuntimeError('Singular coarse prediction')
+        monkeypatch.setattr(tensor_stokes, 'splu', failed_factor)
+    size = 129
+    solver = TensorStokes(Space(size, 1.3, .8))
+    pressure = np.zeros((size, size))
+    pressure[1, 2], pressure[2, 3], pressure[91, 77] = .7, -.3, .002
+    p = pressure.ravel()
+    fx, fy = -(solver.divergence_x.T @ p), -(solver.divergence_y.T @ p)
+    solution = solver.solve(fx, fy, mass=1., viscosity=.0001)
+    np.testing.assert_allclose(solution.pressure, pressure, atol=3e-10)
+    np.testing.assert_allclose(solution.velocity_x, 0., atol=3e-10)
+    np.testing.assert_allclose(solution.velocity_y, 0., atol=3e-10)
 
 
 @pytest.mark.parametrize('scheme', SCHEMES)

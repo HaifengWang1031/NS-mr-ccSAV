@@ -26,6 +26,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 import numpy as np
+from numba import njit
 from numpy.typing import NDArray
 from ..core import Stage, State
 from ..model import SolveResult
@@ -36,6 +37,41 @@ from .quadrature import QuadraturePlan
 from .stokes import SpectralStokes
 
 Array = NDArray[np.float64]
+
+
+_FAST_CONVECTION_MIN_SIZE = 128
+
+
+@njit(cache=True)
+def _homogeneous_convection(u: Array, v: Array, ux: Array, uy: Array,
+                            vx: Array, vy: Array) -> tuple[Array, Array]:
+    """Pointwise (U·grad)U + U div(U)/2, the integrated polynomial skew form."""
+    x, y = np.empty_like(u), np.empty_like(v)
+    for i in range(u.shape[0]):
+        for j in range(u.shape[1]):
+            a, b = u[i, j], v[i, j]
+            half_divergence = .5*(ux[i, j]+vy[i, j])
+            x[i, j] = a*ux[i, j]+b*uy[i, j]+a*half_divergence
+            y[i, j] = a*vx[i, j]+b*vy[i, j]+b*half_divergence
+    return x, y
+
+
+@njit(cache=True)
+def _lid_products(u: Array, v: Array, ux: Array, uy: Array, vx: Array, vy: Array,
+                  gu: Array, gx: Array, gy: Array, weight: Array
+                  ) -> tuple[Array, Array, Array, Array, Array, Array]:
+    """Pointwise weak-form products with built-in horizontal lifting, including its work."""
+    au, av = np.empty_like(u), np.empty_like(u)
+    uu, uv, vv, work = np.empty_like(u), np.empty_like(u), np.empty_like(u), np.empty_like(u)
+    for i in range(u.shape[0]):
+        for j in range(u.shape[1]):
+            a, b = u[i, j]+gu[i, j], v[i, j]
+            dx, dy = gx[i, j], gy[i, j]
+            adv = a*(ux[i, j]+dx)+b*(uy[i, j]+dy)
+            au[i, j], av[i, j] = adv, a*vx[i, j]+b*vy[i, j]
+            uu[i, j], uv[i, j], vv[i, j] = a*a, a*b, b*b
+            work[i, j] = weight[i, j]*(adv*gu[i, j]-(a*dx+b*dy)*a)
+    return au, av, uu, uv, vv, work
 
 
 @dataclass
@@ -220,12 +256,14 @@ class SpectralModel:
         return (*self.lifting.velocity(plan.x, plan.y),
                 *self.lifting.derivatives(plan.x, plan.y))
 
-    def _sample_velocity(self, velocity: Array, plan: QuadraturePlan) -> tuple[Array, ...]:
+    def _sample_velocity(self, velocity: Array, plan: QuadraturePlan, *,
+                         convection: bool = False, with_lifting: bool = True) -> tuple[Array, ...]:
         coefficients = np.asarray(velocity).reshape(2, self.space.size, self.space.size)
-        u, ux, uy = plan.sample(coefficients[0])
-        v, vx, vy = plan.sample(coefficients[1])
+        sample = plan._convection_sample if convection else plan.sample
+        u, ux, uy = sample(coefficients[0])
+        v, vx, vy = sample(coefficients[1])
         fields: tuple[Array, ...] = (u, v, ux, uy, vx, vy)
-        if self.lifting is not None:
+        if with_lifting and self.lifting is not None:
             fields = tuple(field+known for field, known in zip(fields, self._lifting_fields(plan)))
         return fields
 
@@ -237,12 +275,35 @@ class SpectralModel:
         Both use the same quadrature, so <N(w),w> + lifting_work cancels algebraically.
         """
         plan = self._quadrature.get(self.quadrature_extra)
-        u, v, du_dx, du_dy, dv_dx, dv_dy = self._sample_velocity(velocity, plan)
+        fast = (type(self.space) is Space and self.space.size >= _FAST_CONVECTION_MIN_SIZE
+                and np.asarray(velocity).dtype == np.float64)
+        if fast and type(self.lifting) is LidLifting:
+            gu, _, gx, gy, _, _ = self._lifting_fields(plan)
+            if gu.dtype == gx.dtype == gy.dtype == np.float64:
+                u, v, ux, uy, vx, vy = self._sample_velocity(
+                    velocity, plan, convection=True, with_lifting=False)
+                au, av, uu, uv, vv, work = _lid_products(u, v, ux, uy, vx, vy, gu, gx, gy, plan.weight)
+                return np.concatenate([plan._riesz_skew(au, uu, uv).ravel(),
+                                       plan._riesz_skew(av, uv, vv).ravel()]), .5*float(np.sum(work))
+        u, v, du_dx, du_dy, dv_dx, dv_dy = self._sample_velocity(velocity, plan, convection=fast)
+        fast = fast and all(field.dtype == np.float64 for field in (u, v, du_dx, du_dy, dv_dx, dv_dy))
+        if fast and self.lifting is None and 2*plan.x.size-1 >= 3*(self.space.size+1):
+            # Homogeneous tests vanish on the boundary and the current Gauss
+            # order integrates every polynomial term of the weak form exactly.
+            # Keep div(U)/2: weak discrete continuity alone does not null it.
+            x, y = _homogeneous_convection(u, v, du_dx, du_dy, dv_dx, dv_dy)
+            project = plan._riesz_project
+            return np.concatenate([project(x).ravel(), project(y).ravel()]), 0.
         advection_u, advection_v = u*du_dx+v*du_dy, u*dv_dx+v*dv_dy
         flux_uv = u*v
         # Assemble half of ((u.grad)u,test) - ((u.grad)test,u).
-        load_u = .5 * (plan.project(advection_u) - plan.stiffness_load(u*u, flux_uv))
-        load_v = .5 * (plan.project(advection_v) - plan.stiffness_load(flux_uv, v*v))
+        if fast:
+            coeff_u = plan._riesz_skew(advection_u, u*u, flux_uv)
+            coeff_v = plan._riesz_skew(advection_v, flux_uv, v*v)
+        else:
+            load_u = .5 * (plan.project(advection_u) - plan.stiffness_load(u*u, flux_uv))
+            load_v = .5 * (plan.project(advection_v) - plan.stiffness_load(flux_uv, v*v))
+            coeff_u, coeff_v = self._mass_solve(load_u), self._mass_solve(load_v)
         lifting_work = 0.
         if self.lifting is not None:
             g_u, g_v, dg_u_x, dg_u_y, dg_v_x, dg_v_y = self._lifting_fields(plan)
@@ -250,7 +311,7 @@ class SpectralModel:
                          - (u * dg_u_x + v * dg_u_y) * u
                          - (u * dg_v_x + v * dg_v_y) * v)
             lifting_work = .5 * float(np.sum(plan.weight * integrand))
-        return np.concatenate([self._mass_solve(load_u), self._mass_solve(load_v)]), lifting_work
+        return np.concatenate([coeff_u.ravel(), coeff_v.ravel()]), lifting_work
 
     def _total_divergence_inf(self, coefficients_x: Array, coefficients_y: Array) -> float:
         """max |div u| in physical space, including the lifting when there is one."""

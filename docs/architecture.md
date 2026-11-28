@@ -236,6 +236,11 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   可显式注入 [`WallReducedStokes(grid, ...)`](../solver/mac/wall_stokes.py)：复用同一套 MAC
   算子与壁面谱块，在切向壁面自由度上求解完整修正，不在 CG 中调用全域变换。
   最近精确移位可跨阶段复用；默认后端及既有预条件选项不变。
+  Legendre `tensor` 的 96 模态粗压力初值只用于大规模线性响应，粗 LU 归属同一精确
+  移位缓存，未改变时间格式、控制器、状态表示或续算上下文。细 Schur 方程和检查仍执行；
+  见[优化说明](legendre-optimization.md#第六轮低模态压力初值)。
+  大模态速度逆的单轴变换、三对角分解及单精度 Schur 融合归属
+  [`_velocity_bands.py`](../solver/spectral/_velocity_bands.py)，数值接受仍归属 `TensorStokes`。
 - 弱不可压约束残差与物理散度分别保存和检查；压力零均值按物理积分定义。自然流出压力
   不沿用封闭域规范。具体矩阵、缓存、残差及可选依赖见各模型文档。
 

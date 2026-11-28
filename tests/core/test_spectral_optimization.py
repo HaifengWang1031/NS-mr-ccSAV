@@ -8,6 +8,7 @@ from solver.spectral.mass import TensorMass
 from solver.spectral.lifting import LidLifting
 from solver.spectral.stokes import SpectralStokes
 from solver.spectral.quadrature import QuadratureCache
+from solver.spectral import quadrature
 
 
 def test_cached_rectangle_sampling_keeps_physical_coordinates_and_public_arrays(monkeypatch):
@@ -43,6 +44,29 @@ def test_cached_rectangle_sampling_keeps_physical_coordinates_and_public_arrays(
     assert not model._quadrature.plans
 
 
+@pytest.mark.parametrize('extra', [8, 9])
+def test_modal_divergence_covers_every_node_and_highest_degrees(monkeypatch, extra):
+    monkeypatch.setattr(quadrature, '_MODAL_DIVERGENCE_MIN_SIZE', 9)
+    space = Space(9, 1.3, .8)
+    plan = QuadratureCache(space).get(extra)
+    rng = np.random.default_rng(12)
+    u, v = rng.normal(size=(2, space.size, space.size))
+    # Evaluate derivatives of the independent Legendre coefficient representation.
+    from numpy.polynomial.legendre import legder, legval2d
+    def plain(field):
+        n = field.shape[0]
+        out = np.zeros((n+2, n+2))
+        out[:n, :n] = field
+        out[2:, :n] -= field
+        out[:n, 2:] -= field
+        out[2:, 2:] += field
+        return out
+    x, y = np.meshgrid(2*plan.x/space.lx-1, 2*plan.y/space.ly-1)
+    divergence = ((2/space.lx)*legval2d(x, y, legder(plain(u), axis=0))
+                  + (2/space.ly)*legval2d(x, y, legder(plain(v), axis=1)))
+    np.testing.assert_allclose(plan.divergence(u, v), divergence, rtol=1e-12, atol=3e-12)
+
+
 def test_quadrature_cache_is_bounded_and_uses_recent_resolutions():
     cache = QuadratureCache(Space(4), capacity=2)
     first = cache.get(3)
@@ -61,6 +85,18 @@ def test_tensor_mass_inverse_recovers_known_modal_coefficients_on_a_rectangle(si
     recovered = TensorMass(space).solve(mass @ exact)
     np.testing.assert_allclose(recovered, exact, rtol=2e-12, atol=2e-12)
     assert np.linalg.norm(mass @ recovered-mass @ exact) < 1e-14
+
+
+def test_large_tensor_mass_recovers_mixed_parities_with_small_backward_error():
+    from solver.spectral.assembly import velocity_mass
+    space = Space(129, 1.3, .8)
+    exact = np.random.default_rng(73).normal(size=space.velocity_dofs)
+    mass = velocity_mass(space)
+    load = mass @ exact
+    recovered = TensorMass(space).solve(load)
+    # At this order the mass inverse amplifies roundoff in the assembled load.
+    assert np.linalg.norm(recovered-exact) < 1e-11*np.linalg.norm(exact)
+    assert np.linalg.norm(mass @ recovered-load) < 5e-15*np.linalg.norm(load)
 
 
 def test_projected_polynomial_keeps_coefficients_instead_of_weak_loads():

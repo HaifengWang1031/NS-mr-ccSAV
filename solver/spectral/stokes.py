@@ -70,21 +70,24 @@ class SpectralStokes:
         """All pressure modes except the constant one, which is the removed gauge."""
         return self.space.velocity_dofs - 1
 
+    def _assemble_shifted(self, mass: float, viscosity: float) -> sp.csc_matrix:
+        modes = self.space.velocity_dofs
+        momentum = mass * self.mass + viscosity * self.stiffness
+        zero_velocity = sp.csr_matrix((modes, modes))
+        zero_pressure = sp.csr_matrix((self.pressure_dofs, self.pressure_dofs))
+        dx = self.divergence_x[1:, :]
+        dy = self.divergence_y[1:, :]
+        return sp.bmat([[momentum, zero_velocity, -dx.T],
+                        [zero_velocity, momentum, -dy.T],
+                        [dx, dy, zero_pressure]], format='csc')
+
     def _system(self, mass: float, viscosity: float) -> Any:
         key = (float(mass), float(viscosity))
         if key not in self.cache:
             if len(self.cache) >= self.cache_size:
                 self.cache.popitem(last=False)
             start = perf_counter()
-            modes = self.space.velocity_dofs
-            momentum = mass * self.mass + viscosity * self.stiffness
-            zero_velocity = sp.csr_matrix((modes, modes))
-            zero_pressure = sp.csr_matrix((self.pressure_dofs, self.pressure_dofs))
-            dx = self.divergence_x[1:, :]
-            dy = self.divergence_y[1:, :]
-            matrix = sp.bmat([[momentum, zero_velocity, -dx.T],
-                              [zero_velocity, momentum, -dy.T],
-                              [dx, dy, zero_pressure]], format='csc')
+            matrix = self._assemble_shifted(mass, viscosity)
             assembled = perf_counter()
             self.cache[key] = (splu(matrix), matrix)
             finished = perf_counter()
@@ -144,23 +147,30 @@ class SpectralStokes:
         velocity_y = solution[size:2*size]
         pressure = np.zeros((size, count))
         pressure[1:] = solution[2*size:]
-        load_velocity = np.concatenate([load_x, load_y])
-        # The momentum blocks are per component, so the defect is assembled per component
-        # rather than against the stacked velocity vector.
-        defect = np.concatenate([
-            mass*(self.mass @ velocity_x) + viscosity*(self.stiffness @ velocity_x)
-            - self.divergence_x.T @ pressure-load_x,
-            mass*(self.mass @ velocity_y) + viscosity*(self.stiffness @ velocity_y)
-            - self.divergence_y.T @ pressure-load_y])
-        scale = 1 + np.max(np.abs(load_velocity), axis=0)
-        residuals = np.max(np.abs(defect), axis=0)/scale
-        # The constraint is imposed weakly, so the gate is the modal continuity residual
-        # (machine zero, all rows including the gauge row) rather than the pointwise
-        # divergence, which is a resolution diagnostic: the pressure space cannot represent
-        # the unresolved part and the value falls only as the velocity converges. With a
-        # lifting the residual is measured against the inhomogeneous right-hand side, so a
-        # nonzero load does not look like a failed solve.
-        defect_d = self.divergence_x[1:] @ velocity_x + self.divergence_y[1:] @ velocity_y-constraint
+        # Retain each component's defect only until its full-column norm is taken.
+        # All products still use the assembled natural-order weak matrices.
+        residuals, scale = np.zeros(count), np.zeros(count)
+        for velocity, gradient, load_column in ((velocity_x, self.divergence_x.T, load_x),
+                                                 (velocity_y, self.divergence_y.T, load_y)):
+            defect = self.mass @ velocity
+            defect *= mass
+            diffusive = self.stiffness @ velocity
+            diffusive *= viscosity
+            defect += diffusive
+            defect -= gradient @ pressure
+            defect -= load_column
+            absolute = (np.abs(defect) if np.iscomplexobj(defect)
+                        else np.abs(defect, out=defect))
+            np.maximum(residuals, np.max(absolute, axis=0), out=residuals)
+            np.maximum(scale, np.max(np.abs(load_column), axis=0), out=scale)
+        residuals /= 1 + scale
+        # The modal continuity gate includes all pressure rows except the constant
+        # gauge. Pointwise divergence is a separate resolution diagnostic. With
+        # a lifting the residual uses the inhomogeneous continuity right-hand side.
+        defect_d = self.divergence_x @ velocity_x
+        defect_d += self.divergence_y @ velocity_y
+        defect_d = defect_d[1:]
+        defect_d -= constraint
         continuities_inf = (np.max(np.abs(defect_d), axis=0) if self.pressure_dofs
                             else np.zeros(count))
         results = []

@@ -313,9 +313,10 @@ def test_homogeneous_convection_has_zero_work_without_solenoidality(size):
     assert abs(model.inner(nonlinear, velocity)) < 1e-12 * scale
 
 
-@pytest.mark.parametrize('size', [20])
-@pytest.mark.parametrize('with_lifting', [True])
-def test_dealiased_convection_matches_overintegrated_reference(size, with_lifting):
+@pytest.mark.parametrize('size', [20, 23])  # Even/odd modes and Gauss node counts.
+@pytest.mark.parametrize('with_lifting', [False, True])
+def test_dealiased_convection_matches_overintegrated_reference(size, with_lifting, monkeypatch):
+    from solver.spectral import model as spectral_model, quadrature
     space = Space(size, 1.3, .8)
     lifting = LidLifting(space) if with_lifting else None
     model = SpectralModel(space, .1, dealias=3, lifting=lifting)
@@ -323,12 +324,41 @@ def test_dealiased_convection_matches_overintegrated_reference(size, with_liftin
     assert 2*(size+model.quadrature_extra)-1 >= 3*(size+1)
     assert reference.quadrature_extra == 2*size
     velocity = np.random.default_rng(17).standard_normal(2*size*size)
-    got, work = model.nonlinear_with_lifting(velocity)
+    # Reference remains the original discrete weak form.
     expected, expected_work = reference.nonlinear_with_lifting(velocity)
+    monkeypatch.setattr(spectral_model, '_FAST_CONVECTION_MIN_SIZE', size)
+    monkeypatch.setattr(quadrature, '_SYMMETRIC_CONVECTION_MIN_SIZE', size)
+    got, work = model.nonlinear_with_lifting(velocity)
     difference = got-expected
     assert np.sqrt(model.inner(difference, difference)/model.inner(expected, expected)) < 1e-11
     assert abs(work-expected_work) < 1e-11*(1+abs(expected_work))
     assert abs(model.inner(got, velocity)+work) < 1e-11*(1+np.sqrt(model.inner(got, got)*model.inner(velocity, velocity)))
+
+
+def test_nonpolynomial_lifting_keeps_the_discrete_skew_pairing(monkeypatch):
+    from solver.spectral import model as spectral_model, quadrature
+
+    class OscillatoryLid(LidLifting):
+        def samples(self, x, y):
+            a, b = x/self.space.lx, y/self.space.ly
+            k = 91*np.pi  # Deliberately not resolved by the polynomial Gauss rule.
+            envelope = a*(1-a)
+            profile = envelope*np.sin(k*a)
+            derivative = ((1-2*a)*np.sin(k*a)+k*envelope*np.cos(k*a))/self.space.lx
+            dx = np.outer(b, derivative)
+            return np.outer(b, profile), dx, np.broadcast_to(profile/self.space.ly, dx.shape), dx
+
+    size = 17
+    space = Space(size, 1.3, .8)
+    model = SpectralModel(space, .1, lifting=OscillatoryLid(space))
+    velocity = np.random.default_rng(32).normal(size=2*size*size)
+    expected, expected_work = model.nonlinear_with_lifting(velocity)
+    monkeypatch.setattr(spectral_model, '_FAST_CONVECTION_MIN_SIZE', size)
+    monkeypatch.setattr(quadrature, '_SYMMETRIC_CONVECTION_MIN_SIZE', size)
+    got, work = model.nonlinear_with_lifting(velocity)
+    error = got-expected
+    assert model.inner(error, error) < 1e-22*model.inner(expected, expected)
+    assert work == pytest.approx(expected_work, rel=1e-11, abs=1e-12)
 
 
 
