@@ -30,6 +30,7 @@
 | 动量表示或 FEM 对流/SAV 功 | [共同动量 adapter](../solver/momentum.py)、[FEM 弱载荷 adapter](../solver/fem/momentum.py)、下文 FEM 章节 | 物理装配和表示转换分别维护；完整残差与约束检查保留 |
 | MAC 移位 Stokes 后端与线程配置 | [MACOperators](../solver/mac/operators.py)、[TensorStokes](../solver/mac/tensor_stokes.py)、[数值说明](numerics.md#空间算子与-stokes-求解) | 稀疏直接仍是模型默认；预条件与线程不改变真实 Schur 算子或完整约束 |
 | CUDA 驻留 MAC | [CudaMAC](../solver_gpu/mac/model.py)、[ADR 0003](adr/0003-gpu-resident-mac.md) | 可选 CUDA 依赖、显式全场传输、仅三阶 SAV 设备接口；不改变 CPU 默认路径 |
+| CUDA 驻留 Legendre | [CudaSpectral](../solver_gpu/spectral/model.py)、[谱离散](spectral.md#cuda-legendre) | 复用 CPU 基、求积和时间格式；保留压力规范、完整弱方程及物理散度 |
 | I/PI 配置与序列化 | [公共控制器](../solver/adaptivity/__init__.py)；`experiments/controllers.py` 为本地配置 adapter | 实验默认值与启用策略留在本地实验配置中 |
 | 运行身份、保存、复用、完成状态 | [run_support/records.py](../run_support/records.py)、[source.py](../run_support/source.py)、下文记录章节 | 显式来源范围；旧可选键、失败前缀、专属表示校验保留 |
 | 网格、布局、压力标签、读取重建 | 各实验 `records.py` / `representation.py` / `reconstruct.py` | 读取实际保存网格；区分阶段乘子与瞬时半离散压力 |
@@ -257,11 +258,21 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   原累加顺序复用第一阶段速度。压力恢复从两个一维轴谱算 Poisson 倒数，不保留二维表。
   设备接受态仅缓存规约后的诊断量，不保留全场 Laplacian。初值和终点需要重新诊断时，
   不构造占位压力和右端；SAV 和自适应点积使用 cuBLAS FP64，结果留在设备，
-  不构造全场乘积；调用后恢复共享句柄的指针模式和流。
+  不构造全场乘积；CuPy 绑定当前 CUDA 流，共享句柄的指针模式在调用后恢复。
   `solver_gpu.mac.HostHistory` 是可选 `on_advance` 观察器：
   最新接受步的阶段压力转为 NumPy，每隔指定接受步保存一份主机速度快照，环形缓冲
   按容量淘汰旧帧。使用时以 `retain_history=False` 限定标量历史，并不传 GPU `snapshots`；
   求解状态仍在设备，拒步不进入快照。观察器不落盘，不负责进程退出后的续算。
+- `solver_gpu/spectral/` 是可选 Legendre 模型，不是 Fourier 后端。初始化从 `solver/spectral/`
+  复用基、Gauss 点和一维因子；不装配或上传全二维稀疏系统。`model.py` 拥有设备系数、
+  外力、固定顶盖和显式传输；`_quadrature.py` 拥有对流、去混叠、lifting 功和诊断；
+  `_stokes.py` 拥有移位因子、压力求解和原弱方程检查。GPU 共用 `_stage_arrays.py`
+  的 FP64 数组、点积和 SAV 校正原语；时间系数及阶段循环仍只在 `SDIRK3MRSAV`。
+  Legendre 的 `_stage_ops.py` 执行质量配对及 lifting 功，不把弱连续性残差与物理散度混用。
+  大模态 Helmholtz 的奇偶块、带状扫掠和打包工作区归 `_helmholtz.py`；`_folded.py`
+  复用 Gauss 反射给对流和物理散度，不减少原始采样点。两条路径都保留原空间方程检查。
+  CPU 控制器读取标量；非恒定外力由调用者提供，返回 NumPy 时才将该外力向量上传。
+  新模型不改变现有记录格式、重启协议或 CPU 默认后端。
 
 共同推进器保留当前状态、每步标量诊断、最后接受步的阶段压力及指定快照，不默认保存
 每一步全场。诊断、阶段和根历史随步数增长。快照保存请求与实际时刻；最近节点同距时

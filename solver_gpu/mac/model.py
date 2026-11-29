@@ -125,13 +125,13 @@ class CudaMAC:
         return self._resident_state(t, velocity, r, scalar, None)
 
     def combine(self, *terms: tuple[float, cp.ndarray]) -> cp.ndarray:
-        from ._stage_ops import combine
+        from .._stage_arrays import combine
 
         with self._device:
             return combine(*terms)
 
     def inner(self, left: cp.ndarray, right: cp.ndarray) -> float:
-        from ._stage_ops import dot
+        from .._stage_arrays import dot
 
         with self._device:
             return self.grid.area*float(dot(left, right))

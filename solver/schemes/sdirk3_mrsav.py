@@ -44,14 +44,14 @@ class _StageDevice(Protocol):
     @property
     def scalar(self) -> Any: ...
 
-    def nonlinear(self, velocity: Any) -> Any: ...
+    def nonlinear(self, velocity: Any) -> tuple[Any, Any]: ...
     def force_term(self, weights: np.ndarray, dt: float) -> _Term: ...
     def pack_loads(self, rhs: tuple[_Term, ...], convection: list[_Term]) -> Any: ...
     def solve_stage(self, loads: Any, *, shift: float) -> _DeviceResponses: ...
     def combine_into(self, out: Any, *terms: _Term) -> None: ...
     def correct(self, predictor: Any, dt: float, d: float, rhs: Any,
-                solved: _DeviceResponses) -> _DeviceCorrection: ...
-    def work(self, load: Any, velocity: Any) -> Any: ...
+                solved: _DeviceResponses, lifting: Any) -> _DeviceCorrection: ...
+    def work(self, load: Any, velocity: Any, lifting: Any) -> Any: ...
     def check(self, velocity: Any, pressure: Any, loads: _DeviceLoads,
               predictor: Any, correction: _DeviceCorrection, scalar_residual: Any, *,
               shift: float, dt: float, response: Any) -> tuple[Any, Any]: ...
@@ -106,15 +106,18 @@ class SDIRK3MRSAV:
             forces = [momentum.force(state.t+C[j]*dt) for j in range(4)]
             check_stage = getattr(model, 'fused_stage_check', None)
         else:
-            nonlinear = [(device.nonlinear(initial), 0.)]
+            nonlinear = [device.nonlinear(initial)]
         for i in range(4):
             weights = DHAT[i, :i+1]
-            adv_terms, lifting = _convection_terms(weights, nonlinear)
             if device is None:
+                adv_terms, lifting = _convection_terms(weights, nonlinear)
                 convection = model.combine(*adv_terms)
                 force = momentum.force_term(weights, forces[:i+1], dt)
                 previous = momentum.mass(velocity)
             else:
+                adv_terms = [(weight, field) for weight, (field, _) in zip(weights, nonlinear)]
+                # Do not coerce the lifting pairing to a host scalar.
+                lifting = sum(weight*value for weight, (_, value) in zip(weights, nonlinear))
                 force = device.force_term(weights, dt)
                 previous = velocity
             rhs_terms = ((1., previous), force, *[(-model.nu*dt*D[i,j], linear[j]) for j in range(i)])
@@ -145,7 +148,7 @@ class SDIRK3MRSAV:
                 responses = device.solve_stage(packed, shift=shift)
                 del packed
                 v, w, p, q = responses.v, responses.w, responses.p, responses.q
-                correction = device.correct(predictor, dt, d, scalar_rhs, responses)
+                correction = device.correct(predictor, dt, d, scalar_rhs, responses, lifting)
                 loads = responses.loads
                 del responses
                 r, factor, coupling = correction.r, correction.factor, correction.coupling
@@ -179,7 +182,7 @@ class SDIRK3MRSAV:
                 stages.append(scalar_update.record(host.stage(pressure, residual, physical_divergence, r,
                                               scalar_residual=scalar_residual, continuity_residual=continuity)))
             else:
-                work = device.work(loads.convection, velocity)
+                work = device.work(loads.convection, velocity, lifting)
                 scalar_residual = _scalar_residual(d, r, scalar_rhs, dt, factor, work)
                 linear_velocity, pending = device.check(
                     velocity, pressure, loads, predictor, correction, scalar_residual,
@@ -202,7 +205,7 @@ class SDIRK3MRSAV:
             if i < 3:
                 linear.append(linear_velocity)
                 nonlinear.append(momentum.nonlinear_with_lifting(velocity) if device is None
-                                 else (device.nonlinear(velocity), 0.))
+                                 else device.nonlinear(velocity))
         if device is not None:
             return device.finish(state.t+dt, velocity, scalars[-1], embedded, linear_velocity, deferred)
         return Trial(model.state(state.t+dt, velocity, scalars[-1]), stages, embedded_velocity(model, velocities))

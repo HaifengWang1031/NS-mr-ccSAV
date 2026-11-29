@@ -286,3 +286,46 @@ With N=space.size modes, phi_k=P_k-P_{k+2}, k=0,...,N-1, has maximum degree p=N+
 `dealias` retains its meaning as the user-requested extra-node lower bound. `quadrature_extra` exposes the effective value, recalculated if that request changes. Convection loads, the direct lifting pairing, and spectral-model physical diagnostics use this rule consistently. The built-in LidLifting is a projected polynomial in x and linear in y, so the same degree bound applies, including the sharp-lid polynomial projection. This does not remove sharp-corner spatial truncation/Gibbs error, nor prove exact integration for arbitrary non-polynomial custom liftings or forcings. Force projection remains independently controlled by its existing extra argument.
 
 The earlier warning that the default convection rule underintegrates high modes is resolved by this change. The skew identity alone was insufficient; mass-norm agreement with a substantially denser quadrature is now tested at 20, 28 and 40 modes, both with and without a lifting.
+
+## CUDA Legendre
+
+在支持 CUDA 12 的 NVIDIA Linux x86-64 / WSL2 环境执行 `uv sync --locked --extra gpu`。
+`solver_gpu.spectral.CudaSpectral` 与 CPU `SpectralModel` 使用同一单元矩形、速度基、
+压力基和去混叠节点。这不是双周期 Fourier 实现，也不会在 CUDA 不可用时自动回退 CPU。
+
+```python
+import numpy as np
+
+from solver.adaptivity import IController, integrate_adaptive
+from solver.core import State
+from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
+from solver.spectral.assembly import Space
+from solver_gpu.spectral import CudaSpectral
+
+space = Space(16, 1.3, .8)
+model = CudaSpectral(space, nu=.1)
+# 可直接运行的零解小算例；实际计算替换为同空间的主机系数。
+shape = (space.size, space.size)  # [x mode, y mode]
+initial = State(0., np.zeros(shape), np.zeros(shape))
+resident = model.upload_state(initial)
+result = integrate_adaptive(model, SDIRK3MRSAV(), resident, .002, .001,
+                            controller=IController(atol=1e-10, rtol=5e-6))
+assert result.status == 'complete', result.error
+final = model.download_state(result.final)
+last_pressure = model.download_stage_pressure(result.final_stages[-1])
+```
+
+传入此空间的固定 `LidLifting` 可运行移顶算例：只在第一列 Stokes 右端带入边界负载，
+而 SAV 功按总物理速度配对。无外力和定常 NumPy 系数向量无需在推进中传场；
+变时外力 callable 可返回驻留的 CUDA 向量，也可显式提供 NumPy 向量（逐次上传）。
+阶段和嵌入速度、压力及 SAV 校正留在 CUDA；CPU 运行步长控制，接收标量规约。
+公开压力导出仍是零均值的阶段增量乘子。未接入生产检查点或多 GPU。
+
+每阶段仍求同一移位的两个右端，核对原 FP64 弱动量和全部非规范连续性行；
+物理散度另在完整 Gauss 网格测量。大模态 Helmholtz 逆按奇偶拆开一个方向的 FP64
+特征变换，另一个方向做一次打包的带状 LDL 扫掠。大规模压力 Schur 可尝试 FP32
+缺陷校正，但每次都用真实 FP64 Schur 残差判断，未达原容差则继续 FP64。
+大模态的齐次对流按奇偶性复原完整 Gauss 网格；齐次物理散度利用
+\(\max(|e+o|,|e-o|)=|e|+|o|\) 同时计入两个反射节点，顶盖则先复原再加 lifting。
+这些变换不降低求积阶数或丢弃高模态。
+实卡收益与测量范围见[验收记录](validation.md#cuda-legendre)。
