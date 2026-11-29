@@ -96,6 +96,12 @@ stage_pressure = model.download_stage_pressure(result.final_stages[-1])
 `SDIRK3MRSAV` 和导出接口；主机速度系数是 `[x mode, y mode]`，不是 MAC 面数组。
 见[谱 GPU 用法](docs/spectral.md#cuda-legendre)和[实卡计时](docs/validation.md#cuda-legendre)。
 
+`solver_gpu.fourier` 提供双周期 **Fourier–Leray** CUDA 后端：
+`CudaFourier`（Navier–Stokes）、`CudaFourierMHD`（电阻 MHD）和
+`CudaForcedFourierMHD`（受迫 MHD）。初值和导出沿用 CPU Fourier 的实数周期网格布局，
+时间推进仍用共享 `SDIRK3MRSAV`。见 [Fourier CUDA 用法](docs/fourier.md#cuda-fourier)、
+[实卡计时](docs/validation.md#cuda-fourier)。
+
 保存与完整性 interface 见 [run_support](run_support/README.md)。已有完整 MAC 保存记录可
 用公共只读命令分析，不生成新计算：
 
@@ -110,11 +116,11 @@ uv run --locked python -m postprocess.snapshots --run /path/to/run --fields spee
 
 ```text
 solver/                 格式、Model、五类离散、完整线性求解及自适应
-solver_gpu/             可选 CUDA 驻留 MAC、Legendre；不拥有时间格式与持久化
+solver_gpu/             可选 CUDA 驻留 MAC、Legendre、Fourier；不拥有时间格式与持久化
 run_support/            公共记录、身份、校验和显式/历史来源策略
 postprocess/            保存 MAC 场、图/排版、诊断及快照报告/CLI
 tests/core/             算子、阶段、推进、约束、记录与公共后处理回归
-tests/gpu/              在真实 CUDA 上验证 MAC 与 Legendre
+tests/gpu/              在真实 CUDA 上验证 MAC、Legendre 与 Fourier
 tests/references/       测试私有的已知 ODE/PDE/独立离散参照
 tests/checks/           CI、核心必需机制门槛与只读工作区CLI回归
 tests/core_distribution.py  无研究包的完整核心回归入口

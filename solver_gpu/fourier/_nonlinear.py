@@ -1,0 +1,129 @@
+"""Dealiased quadratic loads on resident Fourier coefficients."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import cupy as cp
+from cupyx.scipy.fft import fft, ifft, irfft, rfft
+
+if TYPE_CHECKING:
+    from ._operators import Operators
+
+
+# Keep the single batched cuFFT on smaller grids.
+_MHD_TILE_POINTS = 1 << 22
+_MHD_TILE_ROWS = 256
+
+
+_NS_KINEMATICS = cp.ElementwiseKernel(
+    'complex128 u, complex128 v, float64 kx, float64 ky',
+    'complex128 copy_u, complex128 copy_v, complex128 rotation, complex128 divergence',
+    '''copy_u = u;
+       copy_v = v;
+       const auto curl = kx * v - ky * u;
+       const auto div = kx * u + ky * v;
+       rotation = complex<double>(-curl.imag(), curl.real());
+       divergence = complex<double>(-div.imag(), div.real());''',
+    'fourier_ns_kinematics', options=('--fmad=false',),
+)
+_NS_PRODUCTS = cp.ElementwiseKernel(
+    'float64 u, float64 v, float64 omega, float64 div', 'float64 ax, float64 ay, float64 energy',
+    '''ax = -v * omega + .5 * u * div;
+       ay = u * omega + .5 * v * div;
+       energy = .5 * (u * u + v * v);''',
+    'fourier_ns_rotational_products',
+)
+_NS_OUTPUT = cp.ElementwiseKernel(
+    'complex128 ax, complex128 ay, complex128 energy, float64 kx, float64 ky, bool keep, float64 inv_size',
+    'complex128 out_u, complex128 out_v',
+    '''const double scale = keep ? inv_size : 0.;
+       const complex<double> ie = scale * complex<double>(-energy.imag(), energy.real());
+       out_u = scale * ax + kx * ie;
+       out_v = scale * ay + ky * ie;''',
+    'fourier_ns_rotational_output',
+)
+_MHD_PRODUCTS = cp.ElementwiseKernel(
+    'float64 u, float64 v, float64 bx, float64 by',
+    'float64 diff, float64 shear, float64 emf',
+    '''diff = (u * u - bx * bx) - (v * v - by * by);
+       shear = u * v - bx * by;
+       emf = u * by - v * bx;''',
+    'fourier_mhd_products',
+)
+_MHD_OUTPUT = cp.ElementwiseKernel(
+    'complex128 diff, complex128 shear, complex128 emf, '
+    'float64 kx, float64 ky, float64 inverse_k2, bool keep, float64 inv_size',
+    'complex128 out_u, complex128 out_v, complex128 out_bx, complex128 out_by',
+    '''const double scale = keep ? inv_size : 0.;
+       const complex<double> q = ((kx * kx - ky * ky) * (shear * scale)
+                                  - (kx * ky) * (diff * scale)) * inverse_k2;
+       const complex<double> e = emf * scale;
+       const complex<double> iq(-q.imag(), q.real()), ie(-e.imag(), e.real());
+       out_u = -ky * iq;
+       out_v = kx * iq;
+       out_bx = -ky * ie;
+       out_by = kx * ie;''',
+    'fourier_mhd_output',
+)
+
+
+def navier_stokes(ops: Operators, velocity: cp.ndarray) -> cp.ndarray:
+    """Half (advective + conservative) = omega J u + grad(|u|²/2) + u div(u)/2."""
+    fields = cp.empty((4, *velocity.shape[-2:]), dtype=cp.complex128)
+    _NS_KINEMATICS(*velocity, ops.kx, ops.ky, *fields)
+    samples = ops.to_physical(fields, overwrite=True)
+    del fields
+    products = cp.empty((3, *samples.shape[-2:]), dtype=cp.float64)
+    _NS_PRODUCTS(*samples, *products)
+    del samples
+    # Fuse forward normalization and the strict cutoff into the output sweep.
+    modes = cp.fft.rfft2(products)
+    del products
+    result = cp.empty_like(velocity)
+    _NS_OUTPUT(*modes, ops.kx, ops.ky, ops.mask, ops.inverse_size, *result)
+    return result
+
+
+def mhd(ops: Operators, velocity: cp.ndarray) -> cp.ndarray:
+    """Return projected trace-free momentum and antisymmetric induction flux."""
+    if ops.space.nx*ops.space.ny >= _MHD_TILE_POINTS:
+        return _tiled_mhd(ops, velocity)
+    (u, v), (bx, by) = ops.to_physical(velocity)
+    products = cp.empty((3, *u.shape), dtype=cp.float64)
+    _MHD_PRODUCTS(u, v, bx, by, *products)
+    del u, v, bx, by
+    modes = cp.fft.rfft2(products)
+    del products
+    result = cp.empty_like(velocity)
+    _MHD_OUTPUT(*modes, ops.kx, ops.ky, ops.inverse_k2, ops.mask,
+                ops.inverse_size, *result[0], *result[1])
+    return result
+
+
+def _tiled_mhd(ops: Operators, velocity: cp.ndarray) -> cp.ndarray:
+    """Evaluate all physical points but transform only useful x modes along y."""
+    ny, nx = ops.space.shape
+    end = (nx-1)//3+1  # Strict |kx index| < nx/3, including zero.
+    # Transform y in place on a private, y-contiguous copy of the retained bins.
+    columns = cp.ascontiguousarray(velocity[..., :end].swapaxes(-1, -2))
+    y_samples = ifft(columns, axis=-1, norm='forward', overwrite_x=True).swapaxes(-1, -2)
+    del columns
+    kept = cp.empty((3, end, ny), dtype=cp.complex128)
+    tile = min(_MHD_TILE_ROWS, ny)
+    products = cp.empty((3, tile, nx), dtype=cp.float64)
+    for start in range(0, ny, tile):
+        height = min(tile, ny-start)
+        rows = slice(start, start+height)
+        work = products if height == tile else products[:, :height]
+        (u, v), (bx, by) = irfft(y_samples[..., rows, :], nx, axis=-1, norm='forward', overwrite_x=True)
+        _MHD_PRODUCTS(u, v, bx, by, *work)
+        del u, v, bx, by
+        # Forward x on this slab, discarding bins before any y FFT.
+        kept[..., rows] = rfft(work, axis=-1)[..., :end].swapaxes(-1, -2)
+    del y_samples, products, work
+    modes = fft(kept, axis=-1, overwrite_x=True).swapaxes(-1, -2)
+    result = cp.empty_like(velocity)
+    result[..., end:] = 0.
+    _MHD_OUTPUT(*modes, ops.kx[:, :end], ops.ky, ops.inverse_k2[:, :end], ops.mask[:, :end],
+                ops.inverse_size, *result[0, ..., :end], *result[1, ..., :end])
+    return result

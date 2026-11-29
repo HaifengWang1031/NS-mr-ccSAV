@@ -31,6 +31,7 @@
 | MAC 移位 Stokes 后端与线程配置 | [MACOperators](../solver/mac/operators.py)、[TensorStokes](../solver/mac/tensor_stokes.py)、[数值说明](numerics.md#空间算子与-stokes-求解) | 稀疏直接仍是模型默认；预条件与线程不改变真实 Schur 算子或完整约束 |
 | CUDA 驻留 MAC | [CudaMAC](../solver_gpu/mac/model.py)、[ADR 0003](adr/0003-gpu-resident-mac.md) | 可选 CUDA 依赖、显式全场传输、仅三阶 SAV 设备接口；不改变 CPU 默认路径 |
 | CUDA 驻留 Legendre | [CudaSpectral](../solver_gpu/spectral/model.py)、[谱离散](spectral.md#cuda-legendre) | 复用 CPU 基、求积和时间格式；保留压力规范、完整弱方程及物理散度 |
+| CUDA 驻留 Fourier | [CUDA Fourier 模型](../solver_gpu/fourier/model.py)、[周期 Fourier](fourier.md#cuda-fourier) | 复用周期网格与时间格式；频带、NS 压力规范及完整物理散度不变 |
 | I/PI 配置与序列化 | [公共控制器](../solver/adaptivity/__init__.py)；`experiments/controllers.py` 为本地配置 adapter | 实验默认值与启用策略留在本地实验配置中 |
 | 运行身份、保存、复用、完成状态 | [run_support/records.py](../run_support/records.py)、[source.py](../run_support/source.py)、下文记录章节 | 显式来源范围；旧可选键、失败前缀、专属表示校验保留 |
 | 网格、布局、压力标签、读取重建 | 各实验 `records.py` / `representation.py` / `reconstruct.py` | 读取实际保存网格；区分阶段乘子与瞬时半离散压力 |
@@ -263,7 +264,7 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   最新接受步的阶段压力转为 NumPy，每隔指定接受步保存一份主机速度快照，环形缓冲
   按容量淘汰旧帧。使用时以 `retain_history=False` 限定标量历史，并不传 GPU `snapshots`；
   求解状态仍在设备，拒步不进入快照。观察器不落盘，不负责进程退出后的续算。
-- `solver_gpu/spectral/` 是可选 Legendre 模型，不是 Fourier 后端。初始化从 `solver/spectral/`
+- `solver_gpu/spectral/` 是可选 Legendre 模型。初始化从 `solver/spectral/`
   复用基、Gauss 点和一维因子；不装配或上传全二维稀疏系统。`model.py` 拥有设备系数、
   外力、固定顶盖和显式传输；`_quadrature.py` 拥有对流、去混叠、lifting 功和诊断；
   `_stokes.py` 拥有移位因子、压力求解和原弱方程检查。GPU 共用 `_stage_arrays.py`
@@ -273,6 +274,15 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   复用 Gauss 反射给对流和物理散度，不减少原始采样点。两条路径都保留原空间方程检查。
   CPU 控制器读取标量；非恒定外力由调用者提供，返回 NumPy 时才将该外力向量上传。
   新模型不改变现有记录格式、重启协议或 CPU 默认后端。
+- `solver_gpu/fourier/` 是可选的双周期 NS、电阻 MHD 与受迫 MHD 后端。
+  初始化复用 `FourierSpace` 的网格和频带；`model.py` 拥有设备状态、外力和显式传输；
+  `_operators.py` 拥有双精度 FFT 和批量移位响应；只有可销毁的临时半谱允许 cuFFT 覆盖。
+  `_reductions.py` 对连续数组计算 Parseval、SAV、双右端与 MHD 阶段动量缺陷、
+  全物理网格散度极值和受迫 MHD 诊断。
+  `_nonlinear.py` 拥有去混叠通量；大网格 MHD 按物理行分块，沿 y 轴只变换保留的 x 频带，
+  不减少乘积采样点。NS 保留梯度；MHD 使用消去压力的无迹动量和反对称感应通量。
+  `_stage_ops.py` 接入同一四阶段 `SDIRK3MRSAV`，完整检查两个响应及组合后的阶段方程。
+  CPU 控制器读取规约标量；CPU Fourier 默认路径、持久化和现有实验入口不变。
 
 共同推进器保留当前状态、每步标量诊断、最后接受步的阶段压力及指定快照，不默认保存
 每一步全场。诊断、阶段和根历史随步数增长。快照保存请求与实际时刻；最近节点同距时

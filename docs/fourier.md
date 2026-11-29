@@ -108,3 +108,47 @@ SDIRK3-mr-ccSAV + I 使用独立的 `experiments.mhd_r1.adaptive_run`，支持�
 默认仅跑小网格启动试算，用固定步普通 SDIRK3，不是论文的二阶 RK。原文
 \(1024^2\) 和统计稳态后的约 \(100\tau_{\rm eddy}\) 采样未执行；
 当前报告不拟合谱斜率或生成 PDF 统计。见[试算数据](validation.md#banerjeepandit-r1-小网格试算)。
+
+## CUDA Fourier
+
+在 Linux x86-64 / WSL2 上使用 NVIDIA 驱动，通过 `uv sync --locked --extra gpu`
+安装可选依赖。`solver_gpu.fourier` 可在没有 CUDA 的环境导入，但构造 CUDA 模型时
+没有可用设备会报错，不回退 CPU。`device=0` 指第一张可见卡。
+
+```python
+import numpy as np
+from solver.adaptivity import IController, ScalarErrorControl, integrate_adaptive
+from solver.core import State
+from solver.fourier import FourierSpace
+from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
+from solver_gpu.fourier import CudaFourier
+
+s = FourierSpace(64, 48)
+initial = State(0., .1 * np.sin(s.y), .1 * np.cos(s.x))
+model = CudaFourier(s, nu=.02)
+result = integrate_adaptive(
+    model, SDIRK3MRSAV(gamma=1000.), model.upload_state(initial),
+    .01, .001, controller=IController(rtol=1e-5),
+    scalar_control=ScalarErrorControl(atol=1e-6, gamma=1000.),
+)
+assert result.status == 'complete', result.error
+final = model.download_state(result.final)
+stage_pressure = model.download_stage_pressure(result.final_stages[-1])
+```
+
+`CudaFourierMHD(s, nu, eta)` 和 `CudaForcedFourierMHD(s, nu_plus, nu_minus, force=..., drag=...)`
+上传 CPU `MHDState` 并导出相同的实数场布局。NS 外力按 `(2,ny,nx//2+1)` 提供，
+受迫 MHD 外力按 `(2,2,ny,nx//2+1)` 提供且两场均须无散。两者都支持常量或
+以绝对时间为参数的回调；NumPy 外力系数会上传，CuPy 回调按模型设备返回系数时不需
+上传。外力须满足严格频带，NS 外力不预投影。接受态和阶段压力留在设备，
+需要主机场时显式导出；消去压力的 MHD 返回空数组。
+
+CUDA 仅接入共享 `SDIRK3MRSAV`（固定、给定步长及自适应）。场、双右端求解和
+SAV 校正在设备，控制器读取规约结果。不更改 CPU 六格式支持、生产记录和续算入口。
+NS 计算与原反对称形式等价的
+\(\omega(-v,u)+\nabla(|\boldsymbol u|^2/2)+\boldsymbol u\,\nabla\cdot\boldsymbol u/2\)，
+保留压力所需的梯度项和非无散输入的修正项；两种方程都执行完整物理散度逆变换。
+大网格 MHD 的非线性沿物理 y 行分块，在完整网格上计算乘积；沿 y 轴的 FFT 只处理
+严格保留的 x 半谱列。物理散度检查仍覆盖所有点，只有用完即丢的临时半谱可以被
+cuFFT 覆盖，接受态与用户导出源不变。
+见 [RTX 3060 Ti 验证](validation.md#cuda-fourier)。
