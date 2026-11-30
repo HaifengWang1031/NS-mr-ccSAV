@@ -18,10 +18,19 @@ from solver.schemes.sdirk3_mrsav import (
 )
 
 from .._stage_arrays import correct
-from ._reductions import projected_stage_metrics, response_metrics, sav_pairings
+from ._nonlinear import _tiled_mhd
+from ._reductions import mhd_divergence, projected_stage_metrics, response_metrics, sav_pairings
+from ._stage_band import merge
 
 if TYPE_CHECKING:
     from .model import _Periodic, _Resident
+
+
+_MHD_STAGE_POINTS = 1 << 24
+
+
+def _large_mhd(model: _Periodic) -> bool:
+    return model._projected and model.space.nx*model.space.ny >= _MHD_STAGE_POINTS
 
 
 @cache
@@ -49,8 +58,12 @@ def response_checks(model: _Periodic, z: cp.ndarray, p: cp.ndarray, rhs: cp.ndar
         z, p, rhs, model._damping, ops.kx, ops.ky, mass, viscosity, projected=model._projected,
     )
     residual = defect/(1+load_max)
-    div = ops.physical_max(ops.divergence(z), overwrite=True)
-    physical = cp.max(div, axis=1) if model._projected else div
+    if z.shape[0] > 1 and _large_mhd(model):
+        # Use the same two-field plan as the combined stage; do not retain a four-field workspace.
+        physical = cp.stack([cp.max(ops.physical_max(ops.divergence(column), overwrite=True)) for column in z])
+    else:
+        div = ops.physical_max(ops.divergence(z), overwrite=True)
+        physical = cp.max(div, axis=1) if model._projected else div
     if not model._projected:
         # Below the unscaled tolerance, the scaled inequality holds for any
         # finite physical velocity. Bound the unnormalized FFT intermediates
@@ -76,8 +89,12 @@ class StageOps:
         self._t = state.t
         self._forces: list[cp.ndarray] = []
         self._zero_force = model._constant is None and model._force_at is None
+        ny, nx = model.space.shape
+        self._band = (2*((ny-1)//3)+1, (nx-1)//3+1) if _large_mhd(model) else None
 
     def nonlinear(self, velocity: cp.ndarray) -> tuple[cp.ndarray, float]:
+        if self._band is not None:
+            return _tiled_mhd(self._model._ops, velocity, compact=True), 0.
         return self._model._nonlinear(velocity), 0.
 
     def force_term(self, weights: np.ndarray, dt: float) -> _Term:
@@ -91,8 +108,16 @@ class StageOps:
 
     def pack_loads(self, rhs: tuple[_Term, ...], convection: list[_Term]) -> cp.ndarray:
         loads = cp.empty((2, *self._model._shape), dtype=cp.complex128)
-        combine(*((rhs[0], *rhs[2:]) if self._zero_force else rhs), out=loads[0])
-        combine(*convection, out=loads[1])
+        if self._band is None:
+            combine(*((rhs[0], *rhs[2:]) if self._zero_force else rhs), out=loads[0])
+            combine(*convection, out=loads[1])
+        else:
+            full = rhs[:1] if self._zero_force else rhs[:2]
+            if len(rhs) > 2:
+                merge(loads[0], full, rhs[2:])
+            else:
+                combine(*full, out=loads[0])
+            merge(loads[1], (), convection)
         return loads
 
     def solve_stage(self, loads: cp.ndarray, *, shift: float) -> _DeviceResponses:
@@ -120,14 +145,19 @@ class StageOps:
               shift: float, dt: float, response: cp.ndarray) -> tuple[cp.ndarray, _Pending]:
         m = self._model
         ops = m._ops
-        divergence = ops.divergence(velocity)
-        cont = cp.max(cp.abs(divergence))
+        if self._band is not None:
+            divergence, cont = mhd_divergence(velocity, ops.kx, ops.ky)
+        else:
+            divergence = ops.divergence(velocity)
+            cont = cp.max(cp.abs(divergence))
         physical = cp.atleast_1d(ops.physical_max(divergence, overwrite=True))
         del divergence
         div = cp.max(physical)
         con = loads.convection
         if m._projected:
-            linear, mom, vmax = projected_stage_metrics(velocity, loads.rhs, con, m._damping, shift, response)
+            linear, mom, vmax = projected_stage_metrics(
+                velocity, loads.rhs, con, m._damping, shift, response, band=self._band,
+            )
         else:
             linear = m._damping*velocity
             defect = combine((1., velocity), (shift, linear), (dt, ops.gradient(pressure)),

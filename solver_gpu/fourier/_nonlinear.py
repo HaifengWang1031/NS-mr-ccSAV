@@ -100,7 +100,7 @@ def mhd(ops: Operators, velocity: cp.ndarray) -> cp.ndarray:
     return result
 
 
-def _tiled_mhd(ops: Operators, velocity: cp.ndarray) -> cp.ndarray:
+def _tiled_mhd(ops: Operators, velocity: cp.ndarray, *, compact: bool = False) -> cp.ndarray:
     """Evaluate all physical points but transform only useful x modes along y."""
     ny, nx = ops.space.shape
     end = (nx-1)//3+1  # Strict |kx index| < nx/3, including zero.
@@ -122,6 +122,14 @@ def _tiled_mhd(ops: Operators, velocity: cp.ndarray) -> cp.ndarray:
         kept[..., rows] = rfft(work, axis=-1)[..., :end].swapaxes(-1, -2)
     del y_samples, products, work
     modes = fft(kept, axis=-1, overwrite_x=True).swapaxes(-1, -2)
+    if compact:
+        half = (ny-1)//3
+        result = cp.empty((*velocity.shape[:-2], 2*half+1, end), dtype=velocity.dtype)
+        for src, dst in ((slice(0, half+1), slice(0, half+1)),
+                         (slice(ny-half, ny), slice(half+1, 2*half+1))):
+            _MHD_OUTPUT(*modes[:, src], ops.kx[:, :end], ops.ky[src], ops.inverse_k2[src, :end],
+                        ops.mask[src, :end], ops.inverse_size, *result[0, :, dst], *result[1, :, dst])
+        return result
     result = cp.empty_like(velocity)
     result[..., end:] = 0.
     _MHD_OUTPUT(*modes, ops.kx[:, :end], ops.ky, ops.inverse_k2[:, :end], ops.mask[:, :end],

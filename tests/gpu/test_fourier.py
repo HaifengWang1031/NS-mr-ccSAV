@@ -80,8 +80,11 @@ def test_ns_skew_retains_gradient_and_divergence_correction(cuda):
     assert np.max(np.abs(s.divergence(rhs))) > 1e-2
 
 
-def test_mhd_analytic_flux_and_full_response_check(cuda):
+def test_mhd_analytic_flux_and_full_response_check(cuda, monkeypatch):
     cp, _, CudaFourierMHD, _ = cuda
+    from solver_gpu.fourier import _stage_ops
+
+    monkeypatch.setattr(_stage_ops, '_MHD_STAGE_POINTS', 0)
     s = FourierSpace(20, 19)
     model = CudaFourierMHD(s, .02, .03)
     u, v = -np.sin(s.y), np.sin(s.x)
@@ -122,9 +125,12 @@ def test_tiled_mhd_keeps_dealiased_flux_on_rectangular_grids(cuda, monkeypatch, 
 
 
 @pytest.mark.parametrize('kind', ['ns', 'mhd', 'forced'])
-def test_shared_adaptive_stages_against_cpu(cuda, kind):
+def test_shared_adaptive_stages_against_cpu(cuda, kind, monkeypatch):
     cp, CudaFourier, CudaFourierMHD, CudaForcedFourierMHD = cuda
-    s = FourierSpace(20, 17)
+    from solver_gpu.fourier import _stage_ops
+
+    monkeypatch.setattr(_stage_ops, '_MHD_STAGE_POINTS', 0)
+    s = FourierSpace(20 if kind == 'ns' else 19, 17)
     u, v = .1*np.sin(s.y)+.04, -.16*np.cos(2*s.x)
     r = .2
     forcing = s.to_spectral(np.array([.03+.1*np.cos(s.x), .12*np.sin(s.x)]))
@@ -136,6 +142,9 @@ def test_shared_adaptive_stages_against_cpu(cuda, kind):
         gpu = CudaFourier(s, .03, force=lambda t: cp.multiply(base, 1+4*t, out=scratch))
         initial = State(.05, u, v, r)
     else:
+        # Exercise both signs of y and the last retained x bin in stage history.
+        u = u+.011*np.cos(5*s.y)
+        v = v+.013*np.sin(6*s.x)
         initial = MHDState(.05, u, v, r, magnetic=np.array([.05*np.sin(2*s.y), .18*np.cos(s.x)]))
         if kind == 'forced':
             source = s.to_spectral(np.array([[.1*np.sin(2*s.y), .01*np.ones(s.shape)],

@@ -133,7 +133,17 @@ extern "C" __global__ void fourier_projected_stage(const double2* z, const doubl
         const double k = damping[SPLIT_DAMPING ? (i/(2*modes))*modes+j : j];
         const double2 v = z[i], f = rhs[i], g = convection[i];
         const double2 l = make_double2(k*v.x, k*v.y);
+        // Retain only the strict band while checking every full-grid mode.
+        #if BAND_X
+        const size_t x_idx = j % WIDTH, y_idx = j / WIDTH;
+        constexpr size_t half = BAND_Y/2;
+        if (x_idx < BAND_X && (y_idx <= half || y_idx >= NY-half)) {
+            const size_t row = y_idx <= half ? y_idx : y_idx+size_t(BAND_Y)-NY;
+            linear[(i/modes*BAND_Y+row)*BAND_X+x_idx] = l;
+        }
+        #else
         linear[i] = l;
+        #endif
         const double x = v.x + shift*l.x - f.x + c*g.x;
         const double y = v.y + shift*l.y - f.y + c*g.y;
         values[0] = checked_max(values[0], modulus(x, y));
@@ -203,6 +213,25 @@ extern "C" __global__ void fourier_physical_max(const double* z, size_t count,
 '''
 
 
+_MHD_DIVERGENCE = r'''
+extern "C" __global__ void fourier_mhd_divergence(const double2* z, const double* kx,
+        const double* ky, double2* out, double* partial) {
+    constexpr size_t plane = NY*WIDTH;
+    double values[1] = {};
+    for (size_t i = size_t(blockIdx.x)*THREADS+threadIdx.x; i < 2*plane;
+         i += size_t(gridDim.x)*THREADS) {
+        const size_t slot = i/plane*2*plane+i%plane;
+        const double x = kx[i%WIDTH], y = ky[i%plane/WIDTH];
+        const double2 u = z[slot], v = z[slot+plane];
+        const double re = -(x*u.y+y*v.y), im = x*u.x+y*v.x;
+        out[i] = make_double2(re, im);
+        values[0] = checked_max(values[0], modulus(re, im));
+    }
+    store_block<1, true>(values, partial, gridDim.x, blockIdx.x);
+}
+'''
+
+
 def _blocks(count: int) -> int:
     return min(_MAX_BLOCKS, (count+_ELEMENTS_PER_BLOCK-1)//_ELEMENTS_PER_BLOCK)
 
@@ -259,21 +288,24 @@ def response_metrics(z: cp.ndarray, p: cp.ndarray, rhs: cp.ndarray, damping: cp.
 
 
 @lru_cache(maxsize=16)
-def _projected_stage_kernel(modes: int, split: bool) -> cp.RawKernel:
+def _projected_stage_kernel(ny: int, width: int, split: bool, band: tuple[int, int] | None) -> cp.RawKernel:
+    by, bx = (0, 0) if band is None else band
     return cp.RawKernel(_COMMON+_PROJECTED_STAGE, 'fourier_projected_stage',
-                        options=('--fmad=false', f'-DTHREADS={_THREADS}',
-                                 f'-DMODES={modes}', f'-DSPLIT_DAMPING={int(split)}'))
+                        options=('--fmad=false', f'-DTHREADS={_THREADS}', f'-DMODES={ny*width}',
+                                 f'-DSPLIT_DAMPING={int(split)}', f'-DNY={ny}', f'-DWIDTH={width}',
+                                 f'-DBAND_X={bx}', f'-DBAND_Y={by}'))
 
 
 def projected_stage_metrics(z: cp.ndarray, rhs: cp.ndarray, convection: cp.ndarray,
-                            damping: cp.ndarray, shift: float, response: cp.ndarray,
-                            ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+                            damping: cp.ndarray, shift: float, response: cp.ndarray, *,
+                            band: tuple[int, int] | None = None) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
     """Return the linear field, relative full momentum defect, and velocity scale."""
-    modes = z.shape[-2]*z.shape[-1]
+    ny, width = z.shape[-2:]
+    modes = ny*width
     blocks = _blocks(z.size)
-    linear = cp.empty_like(z)
+    linear = cp.empty_like(z) if band is None else cp.empty((*z.shape[:-2], *band), dtype=z.dtype)
     partial = cp.empty((4, blocks), dtype=cp.float64)
-    _projected_stage_kernel(modes, damping.size == 2*modes)(
+    _projected_stage_kernel(ny, width, damping.size == 2*modes, band)(
         (blocks,), (_THREADS,), (z, rhs, convection, damping, np.float64(shift), response, linear, partial),
     )
     defect, load, adv, vmax = partial.max(axis=1)
@@ -314,3 +346,19 @@ def physical_absmax(samples: cp.ndarray) -> cp.ndarray:
     _physical_max_kernel()((planes*blocks,), (_THREADS,),
                            (samples, np.uint64(count), np.int32(blocks), partial))
     return partial.max(axis=-1).reshape(samples.shape[:-2])
+
+
+@lru_cache(maxsize=16)
+def _mhd_divergence_kernel(ny: int, width: int) -> cp.RawKernel:
+    return cp.RawKernel(_COMMON+_MHD_DIVERGENCE, 'fourier_mhd_divergence',
+                        options=('--fmad=false', f'-DTHREADS={_THREADS}', f'-DNY={ny}', f'-DWIDTH={width}'))
+
+
+def mhd_divergence(z: cp.ndarray, kx: cp.ndarray, ky: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray]:
+    """Build the two full C2R inputs and reduce their joint spectral maximum."""
+    ny, width = z.shape[-2:]
+    blocks = _blocks(2*ny*width)
+    divergence = cp.empty((2, ny, width), dtype=z.dtype)
+    partial = cp.empty(blocks, dtype=cp.float64)
+    _mhd_divergence_kernel(ny, width)((blocks,), (_THREADS,), (z, kx, ky, divergence, partial))
+    return divergence, partial.max()
