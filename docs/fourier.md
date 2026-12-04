@@ -23,6 +23,11 @@ MAC 与 Legendre 的构造、数组、阶段公式和旧实验入口保持原语
 
 非线性使用 `1/2[(u·∇)u+div(u⊗u)]`，保留原始梯度部分，产品严格去混叠。频带内实数场满足离散反对称能量配对；散度为零时与通常的 advective Galerkin 对流一致。周期模型的 lifting 配对为零。
 
+CPU 与 CUDA 的 NS 非线性均用等价旋转形式
+\(\omega(-v,u)+\nabla(|\boldsymbol u|^2/2)+\boldsymbol u\,\nabla\cdot\boldsymbol u/2\)，
+其中 \(\omega=\partial_x v-\partial_y u\)。每次求值需要四个标量二维逆变换和三个正变换；
+梯度项留给压力求解，半散度项保证非无散输入仍满足零自功。
+
 ## Stokes 与零模
 
 求解 `(mass I+viscosity K)u+G pi=b, Du=0`。非零波数上

@@ -8,6 +8,7 @@ max_abs is a modal infinity norm; physical divergence uses inverse FFT separatel
 from collections.abc import Callable, Sequence
 
 import numpy as np
+import pyfftw
 
 from ..core import Stage, State
 from ..model import SolveResult
@@ -68,23 +69,33 @@ class FourierModel:
         return self.physical_divergence_inf(velocity), self.max_abs(self.apply_D(velocity))
 
     def nonlinear(self, velocity: ComplexArray) -> ComplexArray:
-        """Strictly dealiased skew convection: half (advective + conservative).
+        """Strictly dealiased skew convection in rotational form.
 
-        Input and product output use the same retained band. Even-grid Nyquist
-        modes are absent, so the derivative is skew-adjoint on real samples.
-        No Leray projection here: gradient loads must reach the pressure solve.
+        Keep the kinetic-energy gradient for the pressure solve and the
+        half-divergence term for skewness on non-solenoidal inputs.
         """
         s = self.space
         z = s.check_velocity(velocity)
-        values = s.to_physical(z)
-        dx = s.to_physical(1j*s.kx*z)
-        dy = s.to_physical(1j*s.ky*z)
-        advective = s.to_spectral(values[0]*dx+values[1]*dy)
-        u, v = values
-        flux = s.to_spectral(np.stack([u*u, u*v, v*v]))
-        conservative = np.stack([1j*(s.kx*flux[0]+s.ky*flux[1]),
-                                 1j*(s.kx*flux[1]+s.ky*flux[2])])
-        return .5*(advective+conservative)
+        kinematics = pyfftw.empty_aligned((4, *s.spectral_shape), dtype=z.dtype)
+        kinematics[:2] = z
+        kinematics[2] = 1j*(s.kx*z[1]-s.ky*z[0])
+        kinematics[3] = .5j*(s.kx*z[0]+s.ky*z[1])
+        u, v, omega, half_div = s._to_physical(kinematics, overwrite=True)
+        del kinematics
+
+        products = pyfftw.empty_aligned((3, *s.shape), dtype=u.dtype)
+        products[0] = u*half_div-v*omega
+        products[1] = v*half_div+u*omega
+        products[2] = .5*(u*u+v*v)
+        del u, v, omega, half_div
+
+        modes = s.to_spectral(products)
+        result = np.empty_like(modes[:2])
+        modes[2] *= 1j
+        np.multiply(s.kx, modes[2], out=result[0])
+        np.multiply(s.ky, modes[2], out=result[1])
+        result += modes[:2]
+        return result
 
     def nonlinear_with_lifting(self, velocity: ComplexArray) -> tuple[ComplexArray, float]:
         return self.nonlinear(velocity), 0.

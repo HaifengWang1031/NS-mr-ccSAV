@@ -33,8 +33,13 @@ def test_nonlinear_matches_analytic_product_is_unprojected_and_energy_skew():
     # Product only has modes 0 and +/-14 or +/-12; all nonzero outputs are cut here.
     np.testing.assert_allclose(model.nonlinear(high), 0, atol=2e-14)
     assert np.max(np.abs(exact)) > .01
-    arbitrary = s.velocity(u+np.cos(3*x), v, project=False)
-    assert abs(model.inner(arbitrary, model.nonlinear(arbitrary))) < 5e-13
+    w, wx = u+np.cos(3*x), ux-3*np.sin(3*x)
+    arbitrary = s.velocity(w, v, project=False)
+    div = wx+vy
+    expected = s.velocity(w*wx+v*uy+.5*w*div, w*vx+v*vy+.5*v*div, project=False)
+    actual = model.nonlinear(arbitrary)
+    np.testing.assert_allclose(actual, expected, atol=1e-14)
+    assert abs(model.inner(arbitrary, actual)) < 5e-13
 
 
 def test_real_state_stage_and_physical_diagnostics():

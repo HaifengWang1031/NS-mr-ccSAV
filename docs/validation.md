@@ -2,6 +2,13 @@
 
 # 正式验收记录
 
+## CPU Fourier NS 旋转形式
+
+[`test_fourier_model.py`](../tests/core/test_fourier_model.py) 用解析乘积核对无散与非无散输入的
+未投影载荷，并检查严格去混叠、输入不变和零自功；[推进测试](../tests/core/test_fourier_integration.py)
+检查六格式的短时制造解和阶段方程。性能对照限预热后的同进程非线性求值及
+SDIRK3-mr-ccSAV 单步，不用于推断长期运行或多线程性能。
+
 ## Python 3.14 默认环境迁移
 
 macOS arm64 独立环境使用 CPython 3.14.10。`uv.lock` 重新解析了 3.14 的 wheel 和条件依赖，
