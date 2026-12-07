@@ -119,14 +119,18 @@ if TYPE_CHECKING:
     # conformance assignment inside a test file would never be read. A missing or wrongly
     # typed member fails these assignments.
     from .mac_ns import MACNavierStokes
+    from .mac_boussinesq import MACBoussinesq
     from .spectral.model import SpectralModel
     from .fourier.model import FourierModel
     from .fourier.mhd import FourierMHD
+    from .fourier.qg import FourierQG
     from .channel.model import ChannelModel
     from .fem.model import FEMModel
     _staggered_realisation: type[Model] = MACNavierStokes
+    _boussinesq_realisation: type[Model] = MACBoussinesq
     _spectral_realisation: type[Model] = SpectralModel
     _fourier_realisation: type[Model] = FourierModel
     _mhd_realisation: type[Model] = FourierMHD
+    _qg_realisation: type[Model] = FourierQG
     _channel_realisation: type[Model] = ChannelModel
     _fem_realisation: type[Model] = FEMModel

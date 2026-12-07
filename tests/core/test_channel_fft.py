@@ -10,9 +10,11 @@ from solver.integrate import integrate
 
 @pytest.mark.parametrize('nx,ny', [(7, 5), (8, 6), (17, 9)])
 @pytest.mark.parametrize('mass,alpha', [(1., 0.), (1., .013), (0., .2)])
-def test_fft_banded_matches_global_direct_with_full_equations(nx, ny, mass, alpha):
+@pytest.mark.parametrize('workers', [None, 4])
+def test_fft_banded_matches_global_direct_with_full_equations(nx, ny, mass, alpha, workers):
     grid = ChannelGrid(nx, ny, 2.3, .8)
-    direct, fft = ChannelModel(grid, .1), ChannelModel(grid, .1, backend='fft')
+    direct = ChannelModel(grid, .1)
+    fft = ChannelModel(grid, .1, backend='fft', workers=workers)
     loads = np.random.default_rng(54).normal(size=(grid.size, 2))
     a, b = direct.solve(loads, mass=mass, viscosity=alpha), fft.solve(loads, mass=mass, viscosity=alpha)
     np.testing.assert_allclose(a.velocity, b.velocity, rtol=2e-12, atol=2e-12)

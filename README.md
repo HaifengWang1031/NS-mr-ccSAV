@@ -30,8 +30,13 @@ lifting/SAV 功，再检查完整阶段方程。无多项式求根或 Newton 迭
 | [Taylor–Hood FEM](docs/fem.md) | 仿射三角网格、一致质量 P2/P1 | 直接 LU；旧因子缺陷校正/GMRES；可选 PETSc FGMRES＋块 AMG |
 
 另保留开放边界、固定移动壁 lifting、[Hele–Shaw/Brinkman](docs/hele-shaw.md)、
-周期 MHD/受迫 MHD 与完整约束检查。模型、表示与格式的适用条件由各自说明限定；
+周期 MHD/受迫 MHD、[双周期两层 QG](docs/fourier.md#双周期两层准地转-qg)与完整约束检查。
+模型、表示与格式的适用条件由各自说明限定；
 可选后端存在不等于已获所有配置资格。[FEM 后端说明](docs/fem-multigrid.md)单列测量限制。
+
+[MAC 扰动 Boussinesq](docs/boussinesq.md) 在无滑移矩形上联合推进面速度和格心温度，
+采用伴随浮力与分层插值、壁面约化 Stokes 和批量温度 DST 求解。文档给出带外源的
+SDIRK3-mr-ccSAV 使用示例与验证范围。
 
 [自适应说明](solver/adaptivity/README.md)区分 SDIRK2(1)/SDIRK3(2)、I/PI、标量缺陷控制、
 拒步和最小步长策略。Euler 无嵌入或 step-doubling 实现；局部容差不是全局误差上界。

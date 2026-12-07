@@ -18,16 +18,18 @@ class ChannelModel:
     def __init__(self, grid: ChannelGrid, nu: float,
                  force: Callable[[float], Array] | None = None,
                  backend: StokesBackend | Literal['direct', 'fft'] | None = None, cache_size: int = 4,
-                 tolerance: float = 1e-10) -> None:
+                 tolerance: float = 1e-10, *, workers: int | None = None) -> None:
         if not np.isfinite(nu) or nu <= 0:
             raise ValueError('nu must be positive and finite')
+        if workers is not None and backend != 'fft':
+            raise ValueError('Channel workers are only supported by the FFT backend')
         self.grid, self.nu = grid, nu
         self.ops = ChannelOperators(grid)
         self.backend: StokesBackend
         if backend is None or backend == 'direct':
             self.backend = DirectStokes(self.ops, cache_size, tolerance)
         elif backend == 'fft':
-            self.backend = FFTStokes(self.ops, cache_size, tolerance)
+            self.backend = FFTStokes(self.ops, cache_size, tolerance, workers=workers)
         elif isinstance(backend, str):
             raise ValueError('Unknown channel backend')
         else:

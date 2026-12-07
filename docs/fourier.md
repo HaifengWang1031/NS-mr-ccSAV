@@ -83,6 +83,69 @@ assert result.status == 'complete', result.error
 稳定性或物理研究资格，原非零扩散/受迫剪切时间验证仍限SDIRK3。
 固定步 Orszag–Tang 入口、物理诊断及验证范围见实验说明（本地材料：`../experiments/periodic_mhd/README.md`）。
 
+## 双周期两层准地转 QG
+
+`FourierQG` 实现 [Hsieh 等 (2021) 第 2 节式 (1)](https://doi.org/10.1175/JAS-D-20-0368.1)：
+等静止层厚、\(\beta\) 平面、热力松弛和仅下层的线性摩擦。沿用 `FourierSpace` 的严格
+\(2/3\) 去混叠，不加步末滤波或反向急流附近的局部阻尼；可选连续谱阻尼默认关闭。\(F=\lambda^{-2}\)，
+\(\tau=\psi_1-\psi_2\)，其中第 1 层为上层：
+\[
+q_1=\Delta\psi_1-F\tau,\qquad q_2=\Delta\psi_2+F\tau .
+\]
+`q1/q2` 是扰动位涡，不包含非周期背景 \(\beta y\)。\(\beta\)、热力松弛和底层摩擦隐式推进，
+Jacobian 显式推进；普通 Euler 每个波数求一个右端，mr-ccSAV 共用同一 \(2\times2\) 矩阵的
+两个右端，校正两层的同一个辅助标量。共同流函数均值归零，层差均值按热力松弛演化。
+没有压力变量；共享阶段记录的 `pressure` 为空数组。
+
+```python
+import numpy as np
+from solver.fourier import FourierQG, FourierSpace
+from solver.integrate import integrate, step_sizes
+from solver.schemes import IMEXEulerMRSAV
+
+space = FourierSpace(24, 24)
+sigma, tau0 = .65, .5
+y = space.y[:, 0]
+tau_eq = tau0*np.tanh(space.ly/(2*np.pi*sigma)*np.sin(2*np.pi*y/space.ly))
+model = FourierQG(space, deformation_radius=1., beta=.2, r_t=.03, r_m=.2, tau_eq=tau_eq)
+initial = model.initial(.05*np.cos(space.x)+.1*np.sin(space.y),
+                        .03*np.cos(space.x+space.y))
+result = integrate(model, IMEXEulerMRSAV(gamma=1.), initial,
+                   step_sizes(.02, dt=.002), snapshots=[0., .02])
+assert result.status == 'complete', result.error
+psi1, q1 = result.final.psi1, result.final.q1
+```
+
+示例热力剖面是光滑周期双急流，不是论文的精确数值配置。`tau_eq` 为各 y 节点上的
+定常实数样本，省略则无热力输入但仍可有松弛耗散。初值只接收同网格上的 `psi1/psi2`，
+输出流函数和派生位涡为只读实数组 `(ny,nx)`。改用 `IMEXEuler()` 可作普通格式对照。
+`diagnostics` 单列两层动能、有效位能、总能量、修正能量、热力输入、热力耗散、底摩擦
+耗散和两层散度。能量与功率按面积平均；`modified_energy` 在物理能量上加
+\((r-1)^2/(2L_xL_y)\)。\(\gamma\) 是方法参数，示例值不表示长期计算的推荐值。
+固定步长已验证两个 Euler 格式及 `make_scheme("sdirk2_mrsav", gamma=...)`、
+`make_scheme("sdirk3_mrsav", gamma=...)`（从 `solver.schemes` 导入 `make_scheme`）。
+也可通过 `integrate_adaptive()` 使用 I 或 PI 控制器：二/三阶分别设 `estimator_order=2/3`。
+默认以流函数的积分能量范数评估嵌入差；可用 `ScalarErrorControl(atol, gamma)` 联合控制
+SAV 标量的局部缺陷，`gamma` 应与时间格式一致。定步长与自适应验证均为固定网格短时计算，
+见[验证记录](validation.md#双周期两层-qg)。
+不提供 QG 命令行、存盘或绘图。
+
+### 连续谱滤波
+
+在 `FourierQG` 构造时显式传入 `filter_cutoff=K_c`、`filter_strength=alpha` 以启用
+\[
+\widehat{\mathcal Rq}=\alpha\max(|k|-K_c,0)^4\,\widehat q,\qquad q_t=\cdots-\mathcal Rq .
+\]
+\(K_c>0\) 是物理波数，\(\alpha>0\) 不随网格或时间步变化。`filter_strength=0`（默认）关闭。
+两层使用同一阻尼，截止及以下的模态（含零模）不直接衰减。阻尼与热力松弛、底摩擦一起隐式
+推进，不在步末乘衰减因子；启用后诊断单列面积平均的 `filter_energy_dissipation` 和
+`filter_enstrophy_dissipation`，后者对应扰动位涡半平方的耗散率。
+
+对论文的方形参考网格，令 `delta_ref = 128/256`，则
+`filter_cutoff = 0.65*np.pi/delta_ref`、`filter_strength = 23.6*delta_ref**4/h_ref`。
+`h_ref` 是用于标定阻尼的物理时间，不是当前步长；论文实际值尚未核实，无内置默认。
+等价仅指滤波子问题，不是原 AB3 加步末滤波的完整算法。
+
 ## Banerjee–Pandit R1
 
 本地算例 `experiments/mhd_r1` 按 [arXiv:1903.11160v1](https://arxiv.org/abs/1903.11160v1)

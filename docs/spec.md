@@ -20,6 +20,27 @@ or step-doubling estimator. The five current spatial Models are no-slip MAC,
 Legendre, doubly periodic Fourier, Channel MAC, and Taylor–Hood P2/P1 FEM.
 Experiment-specific choices can be narrower than the common solver API.
 
+MACBoussinesq extends the closed rectangular MAC model to stable, linearly
+stratified perturbations with homogeneous Dirichlet velocity and temperature.
+The explicit load combines both transports with the adjoint buoyancy and
+stratification operators in one SAV pairing. Momentum and heat sources are
+additive. Wall-reduced Stokes is the default velocity solve. An independent
+batched DST-II solve handles the temperature. Each solve checks its original
+equations and the composed stage checks the joint residual and full velocity
+divergence. Fixed and prescribed SDIRK2/3-mr-ccSAV are verified with nonzero
+manufactured data. See [model and usage](boussinesq.md).
+
+`FourierQG` is the equal-depth, doubly periodic two-layer QG model of Hsieh et al.
+(2021), section 2 Eq. (1), with strict 2/3 dealiasing and no local sponge or
+step-end filter. An optional fixed-cutoff continuous PV damping rate
+\(d(k)=\alpha(|k|-K_c)_+^4\) enters the implicit linear term; it defaults off.
+The two Euler schemes and SDIRK2/3-mr-ccSAV are verified at
+fixed steps through the public Python integrator. Set the common streamfunction
+mean to zero without discarding the baroclinic mean. The PV is a derived
+perturbation field and pressure is absent. Adaptive SDIRK2/3-mr-ccSAV with I/PI
+is verified on a fixed-grid short-time case for both field-only and joint
+scalar-defect control. Persistence and long-run statistics are outside scope.
+
 The optional `solver_gpu.mac.CudaMAC` is an execution of the same homogeneous
 no-slip rectangular MAC model, not a new space or time scheme. Its initial
 qualification is single-device CUDA FP64, constant face force, shared
