@@ -5,7 +5,7 @@ import pytest
 from solver.spectral.assembly import Space
 from solver.spectral.model import SpectralModel
 from solver.spectral.mass import TensorMass
-from solver.spectral.lifting import LidLifting
+from solver.spectral.lifting import LidLifting, regularised
 from solver.spectral.stokes import SpectralStokes
 from solver.spectral.quadrature import QuadratureCache
 from solver.spectral import quadrature
@@ -150,6 +150,22 @@ def test_batched_model_keeps_lifting_only_on_first_column():
         np.testing.assert_allclose(first.pressure, second.pressure, atol=3e-14)
     combined = model.combine((1., batched[0].velocity), (-.3, batched[1].velocity))
     assert model.max_abs(model.apply_D(combined)) < 1e-13
+
+
+@pytest.mark.parametrize('backend', ['direct', 'tensor'])
+def test_response_divergence_uses_only_its_own_boundary_data(backend):
+    space = Space(6, 1.3, .8)
+    model = SpectralModel(space, .1, lifting=LidLifting(space, regularised), stokes_backend=backend)
+    zero = model.zero_velocity()
+    first, correction = model.solve_columns([zero, zero], mass=1., viscosity=.001)
+    single = model.solve(zero, mass=1., viscosity=.001, with_boundary_data=False)
+
+    # The lid drives the first field. A homogeneous zero load gives exactly zero correction.
+    total = model.diagnostics(model.state(0., first.velocity))
+    assert first.divergence_inf == pytest.approx(total['divergence_inf'], abs=1e-13)
+    for response in (correction, single):
+        np.testing.assert_array_equal(response.velocity, zero)
+        assert response.divergence_inf == 0.
 
 
 def test_factor_cache_reuses_exact_shifts_with_bounded_lru():

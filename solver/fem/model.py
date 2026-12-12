@@ -10,7 +10,7 @@ from skfem.helpers import ddot, div, dot, grad
 from ..core import Stage, State
 from ..model import SolveResult
 from .space import Array, FiniteElementSpace
-from .stokes import FEMStokes
+from .stokes import FEMStokes, StokesSolution
 from .quadrature import P2Quadrature
 from .mass import VelocityMassFactor
 
@@ -46,6 +46,14 @@ class FEMSolution:
     continuity_residual: float
 
 
+@dataclass(frozen=True)
+class _BoundaryTerms:
+    """Fixed Dirichlet contributions to momentum in both representations and to continuity."""
+    weak: Array
+    riesz: Array
+    divergence: Array
+
+
 class FEMModel:
     def __init__(self, space: FiniteElementSpace, nu: float, *, force: Callable[[float], Array] | None = None,
                  tolerance: float = 1e-9, cache_size: int = 4,
@@ -75,6 +83,7 @@ class FEMModel:
         self.component_dofs = tuple(self.velocity_basis.split_indices())
         self.pressure_gauge = pressure_gauge
         self._boundary_values = np.zeros(self.velocity_basis.N)
+        self._boundary_terms: _BoundaryTerms | None = None
         if len(self.free_dofs) < self.pressure_basis.N-int(pressure_gauge):
             raise ValueError('Mesh has too few free velocity DOFs for the pressure constraints')
         self.full_mass = asm(_mass, self.velocity_basis).tocsc()
@@ -104,6 +113,15 @@ class FEMModel:
                                 amg_type=stokes_amg_type)
         size = len(self.free_dofs)
         self.force: Callable[[float], Array] = force if force is not None else lambda t: np.zeros(size)
+
+    def _cache_boundary_terms(self) -> None:
+        """Freeze the prescribed trace after the physical model has set its values."""
+        self._boundary_values.flags.writeable = False
+        load = self.full_linear[self.free_dofs] @ self._boundary_values
+        self._boundary_terms = _BoundaryTerms(
+            weak=load, riesz=self._mass_factor.solve(load),
+            divergence=self.full_divergence @ self._boundary_values,
+        )
 
     def stage_momentum(self) -> Any:
         from ..momentum import Momentum
@@ -270,7 +288,8 @@ class FEMModel:
         return float(self.pressure_weights @ self._pressure(pressure))
 
     def apply_D(self, velocity: Array) -> Array:
-        return np.asarray(self.divergence @ self._velocity(velocity))
+        divergence = np.asarray(self.divergence @ self._velocity(velocity))
+        return divergence if self._boundary_terms is None else divergence + self._boundary_terms.divergence
 
     def max_abs(self, field: Array) -> float:
         if not np.isfinite(field).all():
@@ -278,7 +297,8 @@ class FEMModel:
         return float(np.max(np.abs(field)))
 
     def apply_K(self, velocity: Array) -> Array:
-        return self._mass_factor.solve(self.linear_stiffness @ self._velocity(velocity))
+        linear = self._mass_factor.solve(self.linear_stiffness @ self._velocity(velocity))
+        return linear if self._boundary_terms is None else linear + self._boundary_terms.riesz
 
     def apply_G(self, pressure: Array) -> Array:
         return self._mass_factor.solve(-self.divergence.T @ self._pressure(pressure))
@@ -302,12 +322,35 @@ class FEMModel:
         return self.solve_columns([rhs], mass=mass, viscosity=viscosity)[0]
 
     def solve_columns(self, columns: Sequence[Array], *, mass: float, viscosity: float) -> list[SolveResult]:
-        results = self.stokes.solve_columns([self._velocity(c) for c in columns], mass=mass, viscosity=viscosity)
-        return [FEMSolution(result.velocity, result.pressure, result.residual,
-                            float(np.max(np.abs(self._quadrature.divergence(self.full_velocity(result.velocity),
-                                                                           cache_field=len(results) == 1)))),
-                            result.continuity_residual)
-                for result in results]
+        rhs, constraint = self._stokes_rhs(columns, viscosity=viscosity, weak_load=False)
+        solutions = self.stokes.solve_columns(rhs, mass=mass, viscosity=viscosity, divergence_rhs=constraint)
+        return self._stokes_responses(solutions)
+
+    def _stokes_rhs(self, columns: Sequence[Array], *, viscosity: float,
+                    weak_load: bool) -> tuple[list[Array], Array | None]:
+        """Only the first column carries the fixed trace. SAV corrections are homogeneous."""
+        rhs = [self._velocity(column) for column in columns]
+        boundary = self._boundary_terms
+        if boundary is None or not rhs:
+            return rhs, None
+        rhs[0] = rhs[0] - viscosity*(boundary.weak if weak_load else boundary.riesz)
+        constraint = np.zeros((self.pressure_basis.N, len(rhs)))
+        constraint[:, 0] = -boundary.divergence
+        return rhs, constraint
+
+    def _stokes_responses(self, solutions: Sequence[StokesSolution]) -> list[SolveResult]:
+        """Measure physical divergence on each full field, caching only a single response."""
+        results: list[SolveResult] = []
+        for index, solution in enumerate(solutions):
+            if index == 0:
+                full = self.full_velocity(solution.velocity)
+            else:
+                full = np.zeros(self.velocity_basis.N)
+                full[self.free_dofs] = solution.velocity
+            divergence = self._quadrature.divergence(full, cache_field=len(solutions) == 1)
+            results.append(FEMSolution(solution.velocity, solution.pressure, solution.residual,
+                                       float(np.max(np.abs(divergence))), solution.continuity_residual))
+        return results
 
     def stage_divergences(self, velocity: Array) -> tuple[float, float]:
         return self.physical_divergence_inf(velocity), self.max_abs(self.apply_D(velocity))

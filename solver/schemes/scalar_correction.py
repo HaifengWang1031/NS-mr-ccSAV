@@ -1,5 +1,6 @@
 """Fixed-count frozen-factor SAV stage solves, sharing the two Stokes responses."""
 from dataclasses import dataclass
+from math import isfinite
 from typing import Any
 import numpy as np
 
@@ -34,13 +35,13 @@ def _correction_count(order: int) -> int:
 def _frozen_terms(z: Any, dt: float, d: float, beta: Any, order: int) -> tuple[Any, Any, Any]:
     """Arithmetic only: works on host numbers or resident scalar operands."""
     factor = 1. if order == 1 else (1+z if order == 2 else 1+z+z*z)
-    response = dt*dt*factor*factor*beta
-    return factor, response, d+response
+    beta_term = dt*dt*factor*factor*beta
+    return factor, beta_term, d+beta_term
 
 
 def _frozen_quotient(rhs: Any, dt: float, factor: Any, alpha: Any,
-                     response: Any, denominator: Any) -> Any:
-    return (rhs-dt*factor*alpha+response)/denominator
+                     beta_term: Any, denominator: Any) -> Any:
+    return (rhs-dt*factor*alpha+beta_term)/denominator
 
 
 def _coupling(factor: Any, r: Any) -> Any:
@@ -53,22 +54,27 @@ def _negative_response_limit(scale: Any) -> Any:
 
 def solve_scalar_stage(predictor: float, dt: float, d: float, rhs: float,
                        alpha: float, beta: float, *, order: int) -> ScalarCorrection:
-    """Apply Phi exactly once for orders1/2 and exactly twice for order3.
+    """Apply the frozen update once for orders 1 and 2, twice for order 3.
 
     The returned factor is evaluated at the penultimate iterate. Reuse it in
     velocity, pressure and scalar residuals, including any known lifting work.
     """
     if order not in (1, 2, 3):
         raise ValueError('SAV order must be 1, 2 or 3')
-    if not np.isfinite([predictor, dt, d, rhs, alpha, beta]).all() or dt <= 0 or d <= 0 or beta < 0:
+    if not np.isfinite([predictor, dt, d, rhs]).all() or dt <= 0 or d <= 0:
         raise ValueError('Invalid frozen SAV scalar inputs')
+    # Response pairings can overflow during a trial. Let adaptivity retry it.
+    if not isfinite(alpha) or not isfinite(beta):
+        raise FloatingPointError('Nonfinite SAV response pairing')
+    if beta < 0:
+        raise ValueError('SAV response energy must be nonnegative')
     values = []
     z = predictor
     for _ in range(_correction_count(order)):
-        factor, response, denominator = _frozen_terms(z, dt, d, beta, order)
+        factor, beta_term, denominator = _frozen_terms(z, dt, d, beta, order)
         if not np.isfinite(denominator) or denominator <= 0:
             raise RuntimeError('Invalid frozen SAV scalar denominator')
-        z = _frozen_quotient(rhs, dt, factor, alpha, response, denominator)
+        z = _frozen_quotient(rhs, dt, factor, alpha, beta_term, denominator)
         if not np.isfinite(z):
             raise RuntimeError('Nonfinite frozen SAV correction')
         values.append(float(z))

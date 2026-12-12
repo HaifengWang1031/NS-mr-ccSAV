@@ -4,13 +4,12 @@ from typing import Any, NamedTuple, Protocol, cast
 
 import numpy as np
 
-from ..core import Stage, Trial
-from ..model import EvolutionModel, Model, stage_divergences
+from ..core import Trial
+from ..model import EvolutionModel, Model
 from ..momentum import stage_momentum
-from .scalar_correction import _negative_response_limit, solve_scalar_stage
-from .sdirk3 import C, D, DHAT, _EMBEDDED_WEIGHTS, _convection_terms, embedded_velocity
+from ._sav_stage import STAGE_TOLERANCE as _STAGE_TOLERANCE, StageEquation, solve_sav_stage
+from .sdirk3 import C, D, DHAT, _EMBEDDED_WEIGHTS, embedded_velocity, known_terms
 
-_STAGE_TOLERANCE = 1e-8
 _Term = tuple[float, Any]
 
 
@@ -65,15 +64,12 @@ class _DeviceModel(EvolutionModel, Protocol):
     def _sdirk3_mrsav_device(self, state: Any) -> _StageDevice: ...
 
 
-def _scalar_residual(d: float, r: Any, rhs: Any, dt: float, factor: Any, work: Any) -> Any:
-    return abs(d*r-rhs+dt*factor*work)/(1+abs(rhs)+abs(r))
-
-
 class SDIRK3MRSAV:
     name = 'sdirk3_mrsav'
 
     def __init__(self, gamma: float = 1.) -> None:
-        if not np.isfinite(gamma) or gamma < 0: raise ValueError('gamma must be finite and nonnegative')
+        if not np.isfinite(gamma) or gamma < 0:
+            raise ValueError('gamma must be finite and nonnegative')
         self.gamma = gamma
 
     def step(self, model: Model | _DeviceModel, state: Any, dt: float) -> Trial:
@@ -82,7 +78,8 @@ class SDIRK3MRSAV:
     def step_from_vector(self, model: Model | _DeviceModel, state: Any, dt: float,
                          old: Any = None) -> Trial:
         """Advance using an optional already packed vector of the same input state."""
-        if not np.isfinite(dt) or dt <= 0: raise ValueError('Invalid step size')
+        if not np.isfinite(dt) or dt <= 0:
+            raise ValueError('Invalid step size')
         create_device = getattr(model, '_sdirk3_mrsav_device', None)
         device: _StageDevice | None = None if create_device is None else create_device(state)
         if device is not None:
@@ -92,120 +89,94 @@ class SDIRK3MRSAV:
 
     def _step(self, model: Model | _DeviceModel, state: Any, dt: float,
               old: Any, device: _StageDevice | None) -> Trial:
-        host = cast(Model, model)
         initial = velocity = model.vector(state) if old is None else old
-        velocities = [initial]  # Complete velocity history is only needed on the host path.
         linear: list[Any] = []
-        linear_velocity: Any
-        scalars = [state.r if device is None else device.scalar]
-        stages: list[Stage] = []
-        deferred: list[Any] = []
+        stages: list[Any] = []
         if device is None:
-            momentum = stage_momentum(host)
-            nonlinear = [momentum.nonlinear_with_lifting(initial)]
-            forces = [momentum.force(state.t+C[j]*dt) for j in range(4)]
-            check_stage = getattr(model, 'fused_stage_check', None)
+            momentum = stage_momentum(cast(Model, model))
+            nonlinear_at = momentum.nonlinear_with_lifting
+            nonlinear = [nonlinear_at(initial)]
+            velocities = [initial]
+            forces = [momentum.force(state.t + c*dt) for c in C[:4]]
+            scalars = [state.r]
         else:
-            nonlinear = [device.nonlinear(initial)]
+            nonlinear_at = device.nonlinear
+            nonlinear = [nonlinear_at(initial)]
+            embedded = None
+            scalars = [device.scalar]
+
         for i in range(4):
-            weights = DHAT[i, :i+1]
-            if device is None:
-                adv_terms, lifting = _convection_terms(weights, nonlinear)
-                convection = model.combine(*adv_terms)
-                force = momentum.force_term(weights, forces[:i+1], dt)
-                previous = momentum.mass(velocity)
-            else:
-                adv_terms = [(weight, field) for weight, (field, _) in zip(weights, nonlinear)]
-                # Do not coerce the lifting pairing to a host scalar.
-                lifting = sum(weight*value for weight, (_, value) in zip(weights, nonlinear))
-                force = device.force_term(weights, dt)
-                previous = velocity
-            rhs_terms = ((1., previous), force, *[(-model.nu*dt*D[i,j], linear[j]) for j in range(i)])
             predictor = scalars[-1]
-            scalar_rhs = predictor-self.gamma*dt*sum(D[i,j]*scalars[j+1] for j in range(i))
-            d = 1+self.gamma*dt*D[i,i]
-            shift = model.nu*dt*D[i,i]
+            equation = StageEquation(
+                dt=dt, shift=model.nu*dt*D[i, i], predictor=predictor,
+                scalar_mass=1 + self.gamma*dt*D[i, i],
+                scalar_rhs=predictor - self.gamma*dt*sum(D[i, j]*scalars[j+1] for j in range(i)),
+            )
+            diffusion = tuple((-model.nu*dt*D[i, j], linear[j]) for j in range(i))
             if device is None:
-                rhs = model.combine(*rhs_terms)
-                solved = momentum.solve_columns([rhs, convection], mass=1., viscosity=shift)
-                v, w = solved[0].velocity, solved[1].velocity
-                p, q = solved[0].pressure, solved[1].pressure
-                alpha, beta = momentum.pair_responses(convection, v, w)
-                alpha += lifting
-                if beta < 0. and beta < _negative_response_limit(momentum.cauchy_scale(convection, w)):
-                    raise RuntimeError('Negative Stokes response energy')
-                scalar_update = solve_scalar_stage(predictor, dt, d, scalar_rhs, alpha, max(beta, 0.), order=3)
-                r, factor, coupling = scalar_update.r, scalar_update.factor, scalar_update.coupling
+                convection, force, lifting = known_terms(momentum, nonlinear, forces, i, dt)
+                rhs = model.combine((1., momentum.mass(velocity)), force, *diffusion)
+                velocity, stage, linear_velocity = solve_sav_stage(
+                    momentum, equation, rhs, convection, lifting, order=3, keep_linear=i < 3,
+                )
+                velocities.append(velocity)
+                scalars.append(stage.r)
             else:
-                packed = device.pack_loads(rhs_terms, adv_terms)
-                del rhs_terms, adv_terms, previous, velocity
+                packed, work = _pack_device(device, velocity, diffusion, nonlinear, DHAT[i, :i+1], dt)
+                del velocity, diffusion
                 if i == 3:
-                    # The last two loads now own all needed information from
-                    # earlier Laplacians and nonlinear fields.
+                    # The final loads own all information needed from earlier fields.
                     linear.clear()
                     nonlinear.clear()
-                    del linear_velocity
-                responses = device.solve_stage(packed, shift=shift)
+                velocity, r, stage, linear_velocity = _solve_device(model, device, equation, packed, work)
                 del packed
-                v, w, p, q = responses.v, responses.w, responses.p, responses.q
-                correction = device.correct(predictor, dt, d, scalar_rhs, responses, lifting)
-                loads = responses.loads
-                del responses
-                r, factor, coupling = correction.r, correction.factor, correction.coupling
-            response = dt*coupling
-            velocity = model.combine((1., v), (-response, w))
-            if device is not None:
-                # Release the batched velocity before allocating stage pressure.
-                del v, w
-            pressure = model.combine((1/dt, p), (-coupling, q))
-            if device is not None:
-                del p, q
-            if device is None:
-                work = momentum.pair(convection, velocity)+lifting
-                scalar_residual = _scalar_residual(d, r, scalar_rhs, dt, factor, work)
-                checked = None if check_stage is None else check_stage(
-                    velocity, pressure, rhs, convection, shift=shift, dt=dt, response=response,
-                )
-                if checked is None:
-                    linear_velocity, residual = momentum.stage_linear_residual(
-                        velocity, pressure, rhs, convection, shift=shift, dt=dt, response=response,
-                        keep_linear=i < 3,
-                    )
-                    physical_divergence, continuity = stage_divergences(host, velocity)
-                    vmax = host.max_abs(velocity)
-                else:
-                    linear_velocity, residual, continuity, vmax = checked
-                    physical_divergence = continuity
-                if not np.isfinite([residual, scalar_residual, continuity]).all() or residual > _STAGE_TOLERANCE \
-                        or scalar_residual > _STAGE_TOLERANCE or continuity > _STAGE_TOLERANCE*(1+vmax):
-                    raise RuntimeError(f'SAV stage residuals {residual}, {scalar_residual}, divergence {continuity}')
-                stages.append(scalar_update.record(host.stage(pressure, residual, physical_divergence, r,
-                                              scalar_residual=scalar_residual, continuity_residual=continuity)))
-            else:
-                work = device.work(loads.convection, velocity, lifting)
-                scalar_residual = _scalar_residual(d, r, scalar_rhs, dt, factor, work)
-                linear_velocity, pending = device.check(
-                    velocity, pressure, loads, predictor, correction, scalar_residual,
-                    shift=shift, dt=dt, response=response,
-                )
-                deferred.append(pending)
-                del loads
-            if device is None:
-                velocities.append(velocity)
-            elif i == 0:
-                embedded = velocity
-            elif i == 1:
-                # Stage 1's velocity has had its last RHS use. It can hold
-                # the embedded sum; stage 2 is now the previous velocity.
-                w0, w1, w2, _ = _EMBEDDED_WEIGHTS
-                device.combine_into(embedded, (w0, initial), (w1, embedded), (w2, velocity))
-            elif i == 2:
-                device.combine_into(embedded, (1., embedded), (_EMBEDDED_WEIGHTS[3], velocity))
-            scalars.append(r)
+                embedded = _update_embedded(device, i, initial, embedded, velocity)
+                scalars.append(r)
+            stages.append(stage)
             if i < 3:
                 linear.append(linear_velocity)
-                nonlinear.append(momentum.nonlinear_with_lifting(velocity) if device is None
-                                 else device.nonlinear(velocity))
+                del linear_velocity
+                nonlinear.append(nonlinear_at(velocity))
+
         if device is not None:
-            return device.finish(state.t+dt, velocity, scalars[-1], embedded, linear_velocity, deferred)
+            return device.finish(state.t+dt, velocity, scalars[-1], embedded, linear_velocity, stages)
         return Trial(model.state(state.t+dt, velocity, scalars[-1]), stages, embedded_velocity(model, velocities))
+
+
+def _pack_device(device: _StageDevice, velocity: Any, diffusion: tuple[_Term, ...],
+                 nonlinear: list[tuple[Any, Any]], weights: np.ndarray, dt: float) -> tuple[Any, Any]:
+    # Keep the weighted lifting work on the device, without a host float conversion.
+    convection = [(w, field) for w, (field, _) in zip(weights, nonlinear, strict=True)]
+    lifting = sum(w*value for w, (_, value) in zip(weights, nonlinear, strict=True))
+    rhs = ((1., velocity), device.force_term(weights, dt), *diffusion)
+    return device.pack_loads(rhs, convection), lifting
+
+
+def _solve_device(model: EvolutionModel, device: _StageDevice, equation: StageEquation,
+                  packed: Any, lifting: Any) -> tuple[Any, Any, Any, Any]:
+    """Drop each batch of responses before allocating the next large field."""
+    solved = device.solve_stage(packed, shift=equation.shift)
+    update = device.correct(equation.predictor, equation.dt, equation.scalar_mass,
+                            equation.scalar_rhs, solved, lifting)
+    velocity = equation.velocity(model, solved.v, solved.w, update.coupling)
+    loads, p, q = solved.loads, solved.p, solved.q
+    del solved
+    pressure = equation.pressure(model, p, q, update.coupling)
+    del p, q
+    work = device.work(loads.convection, velocity, lifting)
+    scalar = equation.scalar_residual(update.r, update.factor, work)
+    linear, pending = device.check(velocity, pressure, loads, equation.predictor, update, scalar,
+                                   shift=equation.shift, dt=equation.dt, response=equation.dt*update.coupling)
+    return velocity, update.r, pending, linear
+
+
+def _update_embedded(device: _StageDevice, i: int, initial: Any, embedded: Any, velocity: Any) -> Any:
+    """Reuse the first stage's buffer after its last RHS use at stage two."""
+    w0, w1, w2, w3 = _EMBEDDED_WEIGHTS
+    if i == 0:
+        return velocity
+    if i == 1:
+        device.combine_into(embedded, (w0, initial), (w1, embedded), (w2, velocity))
+    elif i == 2:
+        device.combine_into(embedded, (1., embedded), (w3, velocity))
+    return embedded

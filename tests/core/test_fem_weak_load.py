@@ -1,4 +1,4 @@
-"""Weak momentum preserves the equations, traces and SAV roots of all six formats."""
+"""Weak momentum preserves the equations, traces and SAV corrections of all six formats."""
 import numpy as np
 import pytest
 from skfem import MeshTri
@@ -30,10 +30,34 @@ def model(family, **options):
         outlet_treatment='backflow_damped', **options)
 
 
+@pytest.mark.parametrize('family', ['lid', 'open'])
+@pytest.mark.parametrize('mode', ['riesz', 'weak'])
+def test_only_first_stokes_response_carries_the_fixed_trace(family, mode):
+    m = model(family, fem_load_mode=mode)
+    momentum = stage_momentum(m)
+    zero = m.zero_velocity()
+    zero.flags.writeable = False
+    forcing = np.random.default_rng(45).normal(size=zero.shape)
+    responses = momentum.solve_columns([zero, momentum.mass(forcing), zero], mass=1., viscosity=.02)
+    assert np.linalg.norm(responses[0].velocity) > 0.
+    np.testing.assert_array_equal(responses[2].velocity, zero)
+    for k, (solution, rhs) in enumerate(zip(responses, [zero, forcing, zero], strict=True)):
+        full = np.zeros(m.velocity_basis.N)
+        if k == 0:
+            full[m.boundary_dofs] = m._boundary_values[m.boundary_dofs]
+        full[m.free_dofs] = solution.velocity
+        balance = m.mass @ solution.velocity + .02*(m.full_linear @ full)[m.free_dofs]
+        np.testing.assert_allclose(balance - m.divergence.T @ solution.pressure, m.mass @ rhs, atol=2e-12)
+        np.testing.assert_allclose(m.full_divergence @ full, 0., atol=2e-12)
+        grad = m.velocity_basis.interpolate(full).grad
+        expected = np.max(np.abs(grad[0, 0] + grad[1, 1]))
+        assert solution.divergence_inf == pytest.approx(expected, abs=2e-12)
+
+
 @pytest.mark.parametrize('family', ['closed', 'lid', 'open', 'hele'])
 @pytest.mark.parametrize('scheme', ['imex_euler', 'imex_euler_mrsav', 'sdirk2', 'sdirk2_mrsav',
                                    'sdirk3', 'sdirk3_mrsav'])
-def test_all_formats_keep_physical_fields_pressure_roots_and_reduce_mass_solves(family, scheme):
+def test_all_formats_keep_physical_fields_pressure_corrections_and_reduce_mass_solves(family, scheme):
     direct, weak = model(family), model(family, fem_load_mode='weak', mass_backend='cg')
     rng = np.random.default_rng(51)
     velocity = direct.solve(.02*rng.normal(size=len(direct.free_dofs)), mass=1., viscosity=0.).velocity
@@ -45,7 +69,7 @@ def test_all_formats_keep_physical_fields_pressure_roots_and_reduce_mass_solves(
     assert results[1].state.r == pytest.approx(results[0].state.r, abs=2e-11)
     for a, b in zip(results[0].stages, results[1].stages):
         np.testing.assert_allclose(b.pressure, a.pressure, atol=2e-8, rtol=0.)
-        np.testing.assert_allclose(b.candidates, a.candidates, atol=2e-9, rtol=0.)
+        np.testing.assert_allclose(b.corrections, a.corrections, atol=2e-9, rtol=0.)
         assert b.residual < 1e-8 and b.continuity_residual < 1e-9
         assert b.scalar_residual < 1e-8
     after = [m.performance_metrics()['mass_solves'] for m in (direct, weak)]

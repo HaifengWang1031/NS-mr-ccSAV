@@ -16,7 +16,7 @@ from solver.schemes.sdirk3_mrsav import (
     _Term,
 )
 
-from .._stage_arrays import combine, correct, dot
+from .._stage_arrays import StageSummary, combine, correct, dot, stage_record
 
 if TYPE_CHECKING:
     from .model import CudaSpectral, _DeviceState
@@ -105,25 +105,28 @@ class StageOps:
         lin_res, lin_cont = cp.max(loads.checks[:, :2], axis=0)
         lin_valid = cp.all(loads.checks[:, 2])
         lin_ok = lin_valid & (lin_res <= 100*ops.tolerance) & (lin_cont <= 100*ops.tolerance)
-        metrics = cp.stack((predictor, correction.first, correction.r, correction.factor, residual,
-                            divergence, cont, scalar_residual, stage_ok, lin_ok, lin_res, lin_cont))
-        return linear, _PendingStage(pressure, metrics)
+        summary = StageSummary(
+            predictor=predictor, first=correction.first, r=correction.r, factor=correction.factor,
+            residual=residual, divergence=divergence, continuity=cont, scalar_residual=scalar_residual,
+            stage_ok=stage_ok, solve_ok=lin_ok, solve_residual=lin_res, solve_constraint=lin_cont,
+        )
+        return linear, _PendingStage(pressure, summary.pack())
 
     def finish(self, t: float, velocity: cp.ndarray, r: cp.ndarray, embedded: cp.ndarray,
                linear: cp.ndarray, stages: list[_PendingStage]) -> Trial:
         from .model import _DeviceState
 
         rows = cp.stack([stage.metrics for stage in stages]).get()
-        records = []
+        records: list[Stage] = []
         for stage, row in zip(stages, rows, strict=True):
-            predictor, first, value, factor, res, div, cont, scalar_res, ok, lin_ok, lin_res, lin_cont = map(float, row)
-            if not lin_ok:
-                raise RuntimeError(f'CUDA spectral Stokes residual={lin_res:.3e}, continuity={lin_cont:.3e}')
-            if not ok:
-                raise RuntimeError(f'CUDA spectral SAV stage residuals {res:.3e}, {scalar_res:.3e}, continuity {cont:.3e}')
-            records.append(Stage(stage.pressure, res, div, value, scalar_residual=scalar_res,
-                                 continuity_residual=cont, correction_predictor=predictor,
-                                 corrections=[first, value], frozen_factor=factor))
+            s = StageSummary(*map(float, row))
+            if not s.solve_ok:
+                raise RuntimeError(f'CUDA spectral Stokes residual={s.solve_residual:.3e}, '
+                                   f'continuity={s.solve_constraint:.3e}')
+            if not s.stage_ok:
+                raise RuntimeError(f'CUDA spectral SAV stage residuals {s.residual:.3e}, {s.scalar_residual:.3e}, '
+                                   f'continuity {s.continuity:.3e}')
+            records.append(stage_record(s, stage.pressure))
         final = records[-1]
         state = _DeviceState(t, final.r, velocity, r, self._model._owner, final.divergence_inf)
         return Trial(state, records, embedded)

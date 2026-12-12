@@ -9,7 +9,7 @@ import numpy as np
 from solver.core import Stage, Trial
 from solver.schemes.sdirk3_mrsav import _STAGE_TOLERANCE, _DeviceCorrection, _DeviceLoads, _DeviceResponses, _Term
 
-from .._stage_arrays import combine, correct, dot
+from .._stage_arrays import StageSummary, combine, correct, dot, stage_record
 
 if TYPE_CHECKING:
     from .model import CudaMAC, _DeviceState
@@ -83,24 +83,26 @@ class StageOps:
                     & (div <= _STAGE_TOLERANCE*(1.+vmax)))
         lin_ok = ((lin_finite != 0.) & (lin_res <= _STOKES_TOLERANCE)
                   & (lin_div <= _STOKES_TOLERANCE*(1.+lin_vmax)))
-        metrics = cp.stack((predictor, correction.first, correction.r, correction.factor,
-                            res, div, scalar_residual, stage_ok, lin_ok, lin_res, lin_div))
-        return linear[0], _PendingStage(pressure, metrics, div)
+        summary = StageSummary(
+            predictor=predictor, first=correction.first, r=correction.r, factor=correction.factor,
+            residual=res, divergence=div, scalar_residual=scalar_residual,
+            stage_ok=stage_ok, solve_ok=lin_ok, solve_residual=lin_res, solve_constraint=lin_div,
+        )
+        return linear[0], _PendingStage(pressure, summary.pack(), div)
 
     def finish(self, t: float, velocity: cp.ndarray, r: cp.ndarray, embedded: cp.ndarray,
                linear: cp.ndarray, stages: list[_PendingStage]) -> Trial:
         # No field download here, including on a trial that the controller rejects.
         rows = cp.stack([stage.metrics for stage in stages]).get()
-        records = []
+        records: list[Stage] = []
         for stage, row in zip(stages, rows, strict=True):
-            predictor, first, value, factor, res, div, scalar_res, ok, lin_ok, lin_res, lin_div = map(float, row)
-            if not lin_ok:
-                raise RuntimeError(f'CUDA Stokes residual={lin_res:.3e}, divergence={lin_div:.3e}')
-            if not ok:
-                raise RuntimeError(f'CUDA SAV stage residuals {res:.3e}, {scalar_res:.3e}, divergence {div:.3e}')
-            records.append(Stage(stage.pressure, res, div, value,
-                                 scalar_residual=scalar_res, continuity_residual=div,
-                                 correction_predictor=predictor, corrections=[first, value], frozen_factor=factor))
+            s = StageSummary(*map(float, row))
+            if not s.solve_ok:
+                raise RuntimeError(f'CUDA Stokes residual={s.solve_residual:.3e}, divergence={s.solve_constraint:.3e}')
+            if not s.stage_ok:
+                raise RuntimeError(f'CUDA SAV stage residuals {s.residual:.3e}, {s.scalar_residual:.3e}, '
+                                   f'divergence {s.divergence:.3e}')
+            records.append(stage_record(s, stage.pressure))
         model = self._model
         values = model._stencils.diagnostics(velocity, r, linear, stages[-1].divergence, model._force)
         state = model._resident_state(t, velocity, records[-1].r, r, values)

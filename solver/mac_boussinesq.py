@@ -8,7 +8,7 @@ from .core import Stage, State
 from .mac.grid import Array, MACGrid
 from .mac.kernels import combine_fields, convection
 from .mac.operators import MACOperators
-from .mac.stokes import StokesBackend, StokesResult
+from .mac.stokes import StokesBackend, StokesResult, split_columns
 from .mac.temperature import TemperatureHelmholtz, temperature_advection
 from .mac.wall_stokes import WallReducedStokes
 from .model import SolveResult
@@ -162,16 +162,15 @@ class MACBoussinesq:
         pairs = [self._fields(column) for column in columns]
         uv_rhs = np.column_stack([uv for uv, _ in pairs])
         temperature_rhs = np.stack([theta for _, theta in pairs])
-        temperatures, thermal_residual = self.temperature_solver.solve_columns(
+        temperatures, thermal_residuals = self.temperature_solver.solve_with_residuals(
             temperature_rhs, mass=mass, diffusivity=viscosity*self._thermal_ratio,
         )
         stokes = self.backend.solve(uv_rhs, mass=mass, viscosity=viscosity)
         fields = np.empty((len(pairs), self._size))
         fields[:, :self.grid.size] = stokes.velocity.T
         fields[:, self.grid.size:] = temperatures.reshape(len(pairs), self.grid.np)
-        residual = max(stokes.residual, thermal_residual)
-        return [StokesResult(fields[k], stokes.pressure[:, :, k], residual, stokes.divergence_inf)
-                for k in range(len(pairs))]
+        return [StokesResult(field, flow.pressure, max(flow.residual, float(heat_residual)), flow.divergence_inf)
+                for field, flow, heat_residual in zip(fields, split_columns(stokes), thermal_residuals, strict=True)]
 
     def stage(self, pressure: Array, residual: float, divergence_inf: float, r: float = 0.,
               candidates: Sequence[float] = (), root_residuals: Sequence[float] = (),

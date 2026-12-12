@@ -51,6 +51,21 @@ def test_rejected_trial_does_not_advance_state_on_failure():
     assert all(not item['accepted'] for item in result.attempts)
 
 
+def test_zero_relative_error_scale_rejects_without_a_nan_step():
+    from solver.mac.grid import MACGrid
+    from solver.mac_ns import MACNavierStokes
+
+    model = MACNavierStokes(MACGrid(3, 3), .1)
+    initial = model.state(0., np.zeros(model.grid.size))
+    control = IController(atol=0., rtol=.001, max_rejections=1)
+    result = integrate_adaptive(model, SDIRK3MRSAV(), initial, .2, .1, controller=control)
+    assert result.status == 'failed' and result.final is initial
+    assert len(result.attempts) == 2
+    for attempt in result.attempts:
+        assert attempt['reason'] == 'nonfinite_error'
+        assert 0. < attempt['factor'] < 1.
+
+
 @pytest.mark.parametrize('controller_class', [IController, PIController])
 @pytest.mark.parametrize('scheme_name', ['sdirk2', 'sdirk2_mrsav', 'sdirk3', 'sdirk3_mrsav'])
 def test_terminal_alignment_step_can_be_below_min_step(controller_class, scheme_name):

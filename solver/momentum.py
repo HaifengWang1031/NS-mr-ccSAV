@@ -53,7 +53,7 @@ class Momentum:
     def solve_columns(self, columns: Sequence[Any], *, mass: float, viscosity: float) -> list[SolveResult]:
         return self.model.solve_columns(columns, mass=mass, viscosity=viscosity)
 
-    def stage_linear_residual(self, velocity: Any, pressure: Any, rhs: Any, convection: Any,
+    def unfused_stage_residual(self, velocity: Any, pressure: Any, rhs: Any, convection: Any,
                               *, shift: float, dt: float, response: float,
                               keep_linear: bool) -> tuple[Any, float]:
         """Check the combined stage equation and retain its linear load if needed later."""
@@ -61,6 +61,10 @@ class Momentum:
         defect = self.model.combine((1., self.mass(velocity)), (shift, linear),
                                     (dt, self.gradient(pressure)), (-1., rhs), (response, convection))
         return linear if keep_linear else None, self.residual(defect, rhs, convection, abs(response))
+
+    # A model can specialize the SDIRK3 reduction while retaining the original
+    # coefficient-space calculation for the first two orders.
+    stage_linear_residual = unfused_stage_residual
 
     def residual(self, defect: Any, rhs: Any, convection: Any = None, factor: float = 0.) -> float:
         denominator = 1+self.model.max_abs(rhs)

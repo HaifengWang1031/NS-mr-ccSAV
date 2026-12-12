@@ -3,7 +3,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import scipy.sparse as sp
@@ -11,7 +11,13 @@ from scipy.sparse.linalg import LinearOperator, gmres, splu
 from .ordering import PermutedFactor, nested_dissection
 from .space import Array
 
-_Checks = tuple[Array, Array, Array, Array]
+
+class _Checks(NamedTuple):
+    """Residuals per right-hand side in the original FEM equations."""
+    weak: Array
+    continuity: Array
+    gauge: Array
+    coefficient: Array
 
 
 @dataclass
@@ -178,7 +184,7 @@ class FEMStokes:
                 key: tuple[float, float]) -> _Checks:
         if not np.isfinite(solved).all():
             bad = np.full(load.shape[1], np.inf)
-            return bad, bad, bad, bad
+            return _Checks(bad, bad, bad, bad)
         nv, npres = self.mass.shape[0], self.divergence.shape[0]
         velocity, pressure = solved[:nv], solved[nv:nv+npres]
         mass, viscosity = key
@@ -190,7 +196,7 @@ class FEMStokes:
         gauge = np.abs(self.pressure_weights @ pressure) if self.pressure_gauge else np.zeros(load.shape[1])
         rhs_norm = self.load_norm_lower_bound(load) if rhs is None else np.max(np.abs(rhs), axis=0)
         coefficient = np.max(np.abs(self._mass_solve(defect)), axis=0)/(1+rhs_norm)
-        return weak, continuity, gauge, coefficient
+        return _Checks(weak, continuity, gauge, coefficient)
 
     @staticmethod
     def _valid(checks: _Checks, tolerance: float) -> bool:
@@ -372,10 +378,13 @@ class FEMStokes:
             solved = self._solve_factor(self._factor(key, matrix, robust=True), system_rhs)
             checks = self._checks(solved, checked_rhs, load, prescribed, key)
         if not self._valid(checks, self.tolerance):
-            raise RuntimeError(f'FEM Stokes residual={np.max(checks[0]):.3e}, '
-                               f'continuity={np.max(checks[1]):.3e}, pressure integral={np.max(checks[2]):.3e}, '
-                               f'coefficient residual={np.max(checks[3]):.3e}')
-        self._stats['max_coefficient_residual'] = max(self._stats['max_coefficient_residual'], float(np.max(checks[3])))
-        self._stats['max_continuity_residual'] = max(self._stats['max_continuity_residual'], float(np.max(checks[1])))
+            raise RuntimeError(f'FEM Stokes residual={np.max(checks.weak):.3e}, '
+                               f'continuity={np.max(checks.continuity):.3e}, '
+                               f'pressure integral={np.max(checks.gauge):.3e}, '
+                               f'coefficient residual={np.max(checks.coefficient):.3e}')
+        self._stats['max_coefficient_residual'] = max(
+            self._stats['max_coefficient_residual'], float(np.max(checks.coefficient)))
+        self._stats['max_continuity_residual'] = max(
+            self._stats['max_continuity_residual'], float(np.max(checks.continuity)))
         return [StokesSolution(solved[:nv, k].copy(), solved[nv:nv+npres, k].copy(),
-                               float(checks[0][k]), float(checks[1][k])) for k in range(len(columns))]
+                               float(checks.weak[k]), float(checks.continuity[k])) for k in range(len(columns))]

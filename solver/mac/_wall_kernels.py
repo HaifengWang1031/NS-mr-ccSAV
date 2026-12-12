@@ -3,6 +3,7 @@ import numpy as np
 from numba import get_num_threads, njit, prange, set_num_threads
 
 from .grid import Array
+from .stokes import ColumnNorms
 
 
 @njit(cache=True)
@@ -71,24 +72,29 @@ def recover_modes_parallel(fu: Array, fv: Array, sx: Array, sy: Array,
 
 
 def _full_residuals(u: Array, p: Array, f: Array, hx: float, hy: float,
-                   mass: float, viscosity: float) -> tuple[float, float, float, bool]:
+                   mass: float, viscosity: float) -> tuple[Array, Array, Array, float, bool]:
     """Check every packed velocity face and pressure cell for all RHS columns."""
     ny, nx, cols = p.shape
     nu = ny*(nx-1)
     ax, ay = 1/hx**2, 1/hy**2
-    defect = force = divergence = vmax = 0.
+    # Each parallel iteration owns one row. Reduce over rows after both components.
+    defect = np.zeros((ny, cols))
+    force = np.zeros((ny, cols))
+    divergence = np.empty((ny, cols))
+    vmax = 0.
     bad = 0
     for component in range(2):
         width, height, offset = nx-1+component, ny-component, component*nu
         for j in prange(height):  # type: ignore[attr-defined]
-            row_defect = row_force = row_vmax = 0.
+            row_vmax = 0.
             row_bad = 0
-            for i in range(width):
-                k = offset+j*width+i
-                wall_x = component == 1 and (i == 0 or i == width-1)
-                wall_y = component == 0 and (j == 0 or j == height-1)
-                diagonal = (2+wall_x)*ax+(2+wall_y)*ay
-                for c in range(cols):
+            for c in range(cols):
+                row_defect, row_force = defect[j, c], force[j, c]
+                for i in range(width):
+                    k = offset+j*width+i
+                    wall_x = component == 1 and (i == 0 or i == width-1)
+                    wall_y = component == 0 and (j == 0 or j == height-1)
+                    diagonal = (2+wall_x)*ax+(2+wall_y)*ay
                     value = u[k, c]
                     r = mass*value
                     if viscosity:
@@ -111,15 +117,14 @@ def _full_residuals(u: Array, p: Array, f: Array, hx: float, hy: float,
                     row_defect = max(row_defect, abs(r))
                     row_force = max(row_force, abs(f[k, c]))
                     row_vmax = max(row_vmax, abs(value))
-            defect = max(defect, row_defect)
-            force = max(force, row_force)
+                defect[j, c], force[j, c] = row_defect, row_force
             vmax = max(vmax, row_vmax)
             bad += row_bad
     for j in prange(ny):  # type: ignore[attr-defined]
-        row_divergence = 0.
         row_bad = 0
-        for i in range(nx):
-            for c in range(cols):
+        for c in range(cols):
+            row_divergence = 0.
+            for i in range(nx):
                 east = u[j*(nx-1)+i, c] if i < nx-1 else 0.
                 west = u[j*(nx-1)+i-1, c] if i else 0.
                 north = u[nu+j*nx+i, c] if j < ny-1 else 0.
@@ -127,9 +132,9 @@ def _full_residuals(u: Array, p: Array, f: Array, hx: float, hy: float,
                 div = (east-west)/hx+(north-south)/hy
                 row_bad += int(not (np.isfinite(p[j, i, c]) and np.isfinite(div)))
                 row_divergence = max(row_divergence, abs(div))
-        divergence = max(divergence, row_divergence)
+            divergence[j, c] = row_divergence
         bad += row_bad
-    return defect/(1+force), divergence, vmax, bad == 0
+    return defect, force, divergence, vmax, bad == 0
 
 
 _residual_serial = njit(cache=True)(_full_residuals)
@@ -137,15 +142,16 @@ _residual_parallel = njit(parallel=True)(_full_residuals)
 
 
 def full_residuals(u: Array, p: Array, f: Array, hx: float, hy: float,
-                   mass: float, viscosity: float) -> tuple[float, float, float, bool]:
+                   mass: float, viscosity: float) -> tuple[ColumnNorms, float, bool]:
     """Check all RHS columns using up to four Numba workers."""
     prior = get_num_threads()
-    if prior == 1:
-        return _residual_serial(u, p, f, hx, hy, mass, viscosity)
+    evaluate = _residual_serial if prior == 1 else _residual_parallel
     if prior > 4:
         set_num_threads(4)
     try:
-        return _residual_parallel(u, p, f, hx, hy, mass, viscosity)
+        defect, force, divergence, vmax, finite = evaluate(u, p, f, hx, hy, mass, viscosity)
     finally:
         if prior > 4:
             set_num_threads(prior)
+    norms = ColumnNorms(defect.max(axis=0), force.max(axis=0), divergence.max(axis=0))
+    return norms, vmax, finite

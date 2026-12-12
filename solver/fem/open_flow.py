@@ -1,13 +1,12 @@
 """Fixed Dirichlet inflow and gradient-traction outlet behind the existing Model."""
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 from skfem import FacetBasis
 
 from ..core import State
-from ..model import SolveResult
-from .model import FEMModel, FEMSolution, VectorField
+from .model import FEMModel, VectorField
 from .space import Array, FiniteElementSpace
 from .stokes import FEMStokes
 from .quadrature import P2Quadrature
@@ -46,10 +45,7 @@ class OpenFlowModel(FEMModel):
                 raise ValueError('Nonfinite boundary velocity')
             self._boundary_values[indices] = values_at_nodes[indices]
         self._boundary_values[self.free_dofs] = 0.
-        self._boundary_values.flags.writeable = False
-        self._boundary_K = self._mass_factor.solve(
-            self.full_linear[self.free_dofs] @ self._boundary_values)
-        self._boundary_D = np.asarray(self.full_divergence @ self._boundary_values)
+        self._cache_boundary_terms()
         mesh = self.velocity_basis.mesh
         self._facet_order = max(6, space.quadrature_order)
         self._all_facets = FacetBasis(mesh, self.velocity_basis.elem, facets=mesh.boundary_facets(),
@@ -73,12 +69,6 @@ class OpenFlowModel(FEMModel):
                 **{'boundary_'+key: value for key, value in self._boundary_quadrature.metrics().items()},
                 **{'pressure_'+key: value for key, value in self._pressure_stokes.metrics().items()}}
 
-    def apply_K(self, velocity: Array) -> Array:
-        return super().apply_K(velocity)+self._boundary_K
-
-    def apply_D(self, velocity: Array) -> Array:
-        return super().apply_D(velocity)+self._boundary_D
-
     def _convection_load_with_lifting(self, velocity: Array) -> tuple[Array, float]:
         full = self.full_velocity(velocity)
         load = self._convection_load(full)
@@ -94,25 +84,6 @@ class OpenFlowModel(FEMModel):
         if self.outlet_treatment == 'backflow_damped':
             return normal_velocity+np.maximum(-normal_velocity, 0.)*self._open_mask
         return normal_velocity
-
-    def solve_columns(self, columns: Sequence[Array], *, mass: float, viscosity: float) -> list[SolveResult]:
-        if not len(columns):
-            return super().solve_columns(columns, mass=mass, viscosity=viscosity)
-        adjusted = [self._velocity(c) for c in columns]
-        adjusted[0] = adjusted[0]-viscosity*self._boundary_K
-        constraint = np.zeros((self.pressure_basis.N, len(columns)))
-        constraint[:, 0] = -self._boundary_D
-        solutions = self.stokes.solve_columns(adjusted, mass=mass, viscosity=viscosity,
-                                              divergence_rhs=constraint)
-        results: list[SolveResult] = []
-        for index, solution in enumerate(solutions):
-            full = self.full_velocity(solution.velocity) if index == 0 else np.zeros(self.velocity_basis.N)
-            if index:
-                full[self.free_dofs] = solution.velocity
-            divergence = float(np.max(np.abs(self._quadrature.divergence(full, cache_field=len(solutions) == 1))))
-            results.append(FEMSolution(solution.velocity, solution.pressure, solution.residual,
-                                       divergence, solution.continuity_residual))
-        return results
 
     def instantaneous_solution(self, velocity: Array, t: float) -> tuple[Array, Array]:
         """Constrained velocity rate and physical semidiscrete pressure, not a stage increment."""

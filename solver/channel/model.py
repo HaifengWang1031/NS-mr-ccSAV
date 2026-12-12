@@ -6,7 +6,7 @@ import numpy as np
 
 from ..core import Stage, State
 from ..mac.grid import Array
-from ..mac.stokes import DirectStokes, StokesBackend, StokesResult
+from ..mac.stokes import DirectStokes, StokesBackend, StokesResult, split_columns
 from ..model import SolveResult
 from .grid import ChannelGrid
 from .kernels import convection, divergence
@@ -84,9 +84,11 @@ class ChannelModel:
 
     def solve_columns(self, columns: Sequence[Array], *, mass: float,
                       viscosity: float) -> list[SolveResult]:
-        solved = self.solve(np.column_stack(columns), mass=mass, viscosity=viscosity)
-        return [StokesResult(solved.velocity[:, k], solved.pressure[:, :, k],
-                            solved.residual, solved.divergence_inf) for k in range(len(columns))]
+        """Direct and FFT return per-column diagnostics. Custom backends may share batch checks."""
+        loads = np.column_stack(columns)
+        if isinstance(self.backend, FFTStokes):
+            return list(self.backend.solve_columns(loads, mass=mass, viscosity=viscosity))
+        return list(split_columns(self.solve(loads, mass=mass, viscosity=viscosity)))
 
     def stage(self, pressure: Array, residual: float, divergence_inf: float, r: float = 0.,
               candidates: Sequence[float] = (), root_residuals: Sequence[float] = (),

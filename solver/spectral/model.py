@@ -200,8 +200,8 @@ class SpectralModel:
 
     def physical_divergence_inf(self, velocity: Array) -> float:
         size = self.space.size
-        return self._total_divergence_inf(velocity[:self.modes].reshape(size, size),
-                                          velocity[self.modes:].reshape(size, size))
+        return self._divergence_inf(velocity[:self.modes].reshape(size, size),
+                                    velocity[self.modes:].reshape(size, size), with_lifting=True)
 
     def stage_divergences(self, velocity: Array) -> tuple[float, float]:
         return self.physical_divergence_inf(velocity), self.max_abs(self.apply_D(velocity))
@@ -313,11 +313,11 @@ class SpectralModel:
             lifting_work = .5 * float(np.sum(plan.weight * integrand))
         return np.concatenate([coeff_u.ravel(), coeff_v.ravel()]), lifting_work
 
-    def _total_divergence_inf(self, coefficients_x: Array, coefficients_y: Array) -> float:
-        """max |div u| in physical space, including the lifting when there is one."""
+    def _divergence_inf(self, coefficients_x: Array, coefficients_y: Array, *, with_lifting: bool) -> float:
+        """Sample the physical divergence of the total field or a homogeneous correction."""
         plan = self._quadrature.get(self.quadrature_extra)
         divergence = plan.divergence(coefficients_x, coefficients_y)
-        if self.lifting is not None:
+        if with_lifting and self.lifting is not None:
             if type(self.lifting) is LidLifting:
                 _, _, gux, _, _, gvy = self._lifting_fields(plan)
                 divergence = divergence + gux + gvy
@@ -349,7 +349,8 @@ class SpectralModel:
                                      mass=mass, viscosity=viscosity, continuity=continuity)
         return SpectralSolution(np.concatenate([solution.velocity_x.reshape(-1), solution.velocity_y.reshape(-1)]),
                                 solution.pressure.reshape(-1), solution.residual,
-                                self._total_divergence_inf(solution.velocity_x, solution.velocity_y))
+                                self._divergence_inf(solution.velocity_x, solution.velocity_y,
+                                                     with_lifting=with_boundary_data))
 
     def solve_columns(self, columns: Sequence[Array], *, mass: float, viscosity: float) -> list[SolveResult]:
         """One batched solve; only the first right-hand side carries the boundary data.
@@ -374,8 +375,8 @@ class SpectralModel:
                                               continuities=continuity)
         return [SpectralSolution(np.r_[s.velocity_x.reshape(-1), s.velocity_y.reshape(-1)],
                                  s.pressure.reshape(-1), s.residual,
-                                 self._total_divergence_inf(s.velocity_x, s.velocity_y))
-                for s in solutions]
+                                 self._divergence_inf(s.velocity_x, s.velocity_y, with_lifting=index == 0))
+                for index, s in enumerate(solutions)]
 
     def stage(self, pressure: Array, residual: float, divergence_inf: float, r: float = 0.,
               candidates: Sequence[float] = (), root_residuals: Sequence[float] = (),

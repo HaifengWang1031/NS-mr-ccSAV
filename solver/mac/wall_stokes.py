@@ -131,16 +131,15 @@ class WallReducedStokes(TensorStokes):
         velocity = np.concatenate((u, v))
         pressure = transform(pressure_modes, self._pressure_basis.axes, inverse=True, overwrite=True)
 
-        residual, divergence, vmax, finite = full_residuals(
+        norms, vmax, finite = full_residuals(
             velocity, pressure, force, g.hx, g.hy, mass, viscosity,
         )
-        if not finite or residual > self.tolerance or divergence > self.tolerance*(1+vmax):
-            raise RuntimeError(f'Stokes residual={residual:.3e}, divergence={divergence:.3e}')
+        result = norms.checked_result(
+            velocity, pressure, batched=rhs.ndim == 2, tolerance=self.tolerance, finite=finite, vmax=vmax,
+        )
         self.solve_seconds += perf_counter()-start
         self.total_iterations += sum(iterations)
         self.last_iterations = iterations
         self.solves += 1
         self.right_hand_sides += cols
-        if rhs.ndim == 1:
-            return StokesResult(velocity[:, 0], pressure[:, :, 0], residual, divergence)
-        return StokesResult(velocity, pressure, residual, divergence)
+        return result

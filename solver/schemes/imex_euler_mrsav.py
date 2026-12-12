@@ -1,11 +1,12 @@
-"""First-order IMEX Euler-mr-ccSAV with one frozen scalar correction, Q=1."""
+"""IMEX Euler-mr-ccSAV with one frozen correction and unit polynomial factor."""
 from typing import Any
+
 import numpy as np
 
 from ..core import Trial
-from ..model import Model, stage_divergences
+from ..model import Model
 from ..momentum import stage_momentum
-from .scalar_correction import solve_scalar_stage
+from ._sav_stage import StageEquation, solve_sav_stage
 
 
 class IMEXEulerMRSAV:
@@ -21,33 +22,13 @@ class IMEXEulerMRSAV:
             raise ValueError('Invalid step size or scalar state')
         momentum = stage_momentum(model)
         old = model.vector(state)
-        convection, lifting_work = momentum.nonlinear_with_lifting(old)
+        convection, lifting = momentum.nonlinear_with_lifting(old)
         rhs = model.combine((1., momentum.mass(old)), (dt, momentum.force(state.t)))
-        solved = momentum.solve_columns([rhs, convection], mass=1., viscosity=model.nu*dt)
-        V, W = solved[0].velocity, solved[1].velocity
-        alpha = momentum.pair(convection, V)+lifting_work
-        beta = momentum.pair(convection, W)
-        if beta < 0.:
-            scale = momentum.cauchy_scale(convection, W)
-            if beta < -1e-12*(1+scale):
-                raise RuntimeError('Negative Stokes response energy')
-        beta = max(beta, 0.)
-        scalar_mass = 1+self.gamma*dt
-        scalar_update = solve_scalar_stage(state.r, dt, scalar_mass, state.r, alpha, beta, order=1)
-        r, correction = scalar_update.r, scalar_update.coupling
-        velocity = model.combine((1., V), (-dt*correction, W))
-        pressure = model.combine((1/dt, solved[0].pressure), (-correction, solved[1].pressure))
-        scalar = scalar_mass*r-state.r+dt*(momentum.pair(convection, velocity)+lifting_work)
-        scalar_residual = abs(scalar)/(1+abs(state.r)+abs(r))
-        defect = model.combine((1., momentum.mass(velocity)), (model.nu*dt, momentum.linear(velocity)),
-                               (dt, momentum.gradient(pressure)), (-1., rhs), (dt*correction, convection))
-        residual = momentum.residual(defect, rhs, convection, dt*abs(correction))
-        physical_divergence, continuity = stage_divergences(model, velocity)
-        if not np.isfinite([r, residual, scalar_residual, physical_divergence, continuity,
-                            model.max_abs(velocity), model.max_abs(pressure)]).all() \
-                or residual > 1e-8 or scalar_residual > 1e-8 \
-                or continuity > 1e-8*(1+model.max_abs(velocity)):
-            raise RuntimeError(f'IMEX Euler SAV residuals {residual}, {scalar_residual}, divergence {continuity}')
-        stage = scalar_update.record(model.stage(pressure, residual, physical_divergence, r,
-                            scalar_residual=scalar_residual, continuity_residual=continuity))
-        return Trial(model.state(state.t+dt, velocity, r), [stage])
+        equation = StageEquation(
+            dt=dt, shift=model.nu*dt, predictor=state.r,
+            scalar_mass=1 + self.gamma*dt, scalar_rhs=state.r,
+        )
+        velocity, stage, _ = solve_sav_stage(
+            momentum, equation, rhs, convection, lifting, order=1, keep_linear=False,
+        )
+        return Trial(model.state(state.t+dt, velocity, stage.r), [stage])

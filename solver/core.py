@@ -1,8 +1,10 @@
 """Accepted state and stage diagnostics; schemes do not mutate their input."""
+
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar
 from .mac.grid import Array
 from .model import EvolutionModel, Model
+
 
 @dataclass(frozen=True)
 class State:
@@ -10,6 +12,7 @@ class State:
     u: Array
     v: Array
     r: float = 0.0
+
 
 @dataclass
 class Stage:
@@ -28,12 +31,21 @@ class Stage:
 
 def stage_diagnostics(stage: Stage) -> dict[str, Any]:
     """Accepted-stage record; legacy root fields and fixed corrections have distinct meanings."""
-    return {'r': stage.r, 'candidates': stage.candidates, 'root_residuals': stage.root_residuals,
-            'root_count': len(stage.candidates), 'residual': stage.residual,
-            'scalar_residual': stage.scalar_residual, 'divergence_inf': stage.divergence_inf,
-            'continuity_residual': stage.continuity_residual,
-            'correction_predictor': stage.correction_predictor, 'corrections': stage.corrections,
-            'correction_count': len(stage.corrections), 'frozen_factor': stage.frozen_factor}
+    return {
+        'r': stage.r,
+        'candidates': stage.candidates,
+        'root_residuals': stage.root_residuals,
+        'root_count': len(stage.candidates),
+        'residual': stage.residual,
+        'scalar_residual': stage.scalar_residual,
+        'divergence_inf': stage.divergence_inf,
+        'continuity_residual': stage.continuity_residual,
+        'correction_predictor': stage.correction_predictor,
+        'corrections': stage.corrections,
+        'correction_count': len(stage.corrections),
+        'frozen_factor': stage.frozen_factor,
+    }
+
 
 @dataclass
 class Trial:
@@ -41,11 +53,14 @@ class Trial:
     stages: list[Stage]
     embedded_velocity: Any | None = None
 
+
 @dataclass
 class History:
-    """Only the most recent accepted state is needed by these one-step schemes."""
+    """Legacy import for callers storing a state and count. The drivers use Result.final."""
+
     state: Any
     accepted_steps: int = 0
+
 
 _ModelT = TypeVar('_ModelT', bound=EvolutionModel, contravariant=True, default=Model)
 

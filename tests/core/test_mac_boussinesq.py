@@ -96,16 +96,36 @@ def test_joint_shifted_responses_match_manufactured_fields_and_pressure(backend_
                              mass*temperature.ravel()
                              + viscosity*(gamma/nu)*(thermal @ temperature.ravel())])
         saved = np.array(rhs).copy()
-        batched = model.solve_columns(rhs, mass=mass, viscosity=viscosity)
+        zero = np.zeros_like(rhs[0])
+        batched = model.solve_columns([*rhs, zero], mass=mass, viscosity=viscosity)
+        np.testing.assert_array_equal(batched[-1].velocity, zero)
+        assert batched[-1].residual == batched[-1].divergence_inf == 0.
         np.testing.assert_array_equal(rhs, saved)
         single = model.solve(rhs[0], mass=mass, viscosity=viscosity)
         np.testing.assert_allclose(single.velocity, batched[0].velocity, atol=2e-11)
-        for j, result in enumerate(batched):
+        for j, result in enumerate(batched[:-1]):
             np.testing.assert_allclose(result.velocity, np.r_[velocities[j], temperatures[j].ravel()],
                                        rtol=0., atol=2e-11)
             np.testing.assert_allclose(result.pressure, pressures[j], rtol=0., atol=2e-10)
             assert np.max(np.abs(model.apply_D(result.velocity))) < 2e-10
             assert result.residual < 2e-10
+
+
+def test_thermal_only_columns_retain_individual_checks_and_public_batch_maximum() -> None:
+    grid = MACGrid(7, 5)
+    model = MACBoussinesq(grid, nu=.1, gamma=.1, alpha=1., backend=DirectStokes(MACOperators(grid)))
+    loads = np.random.default_rng(72).normal(size=(2, grid.ny, grid.nx))
+    loads[0] *= 1e-6
+    thermal = model.temperature_solver
+    fields, maximum = thermal.solve_columns(loads, mass=1., diffusivity=.02)
+    columns = [np.r_[np.zeros(grid.size), load.ravel()] for load in loads]
+    responses = model.solve_columns(columns, mass=1., viscosity=.02)
+    for field, load, result in zip(fields, loads, responses, strict=True):
+        defect = field - load + .02*thermal.apply_K(field)
+        assert result.residual == np.max(np.abs(defect))/(1 + np.max(np.abs(load)))
+        assert result.divergence_inf == 0.
+    assert isinstance(maximum, float)
+    assert maximum == max(result.residual for result in responses)
 
 
 @pytest.mark.parametrize("name", ["sdirk2_mrsav", "sdirk3_mrsav"])

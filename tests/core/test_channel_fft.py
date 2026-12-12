@@ -24,6 +24,18 @@ def test_fft_banded_matches_global_direct_with_full_equations(nx, ny, mass, alph
     assert b.divergence_inf < 1e-11
 
 
+def test_fft_model_returns_residual_and_divergence_per_column():
+    grid = ChannelGrid(8, 6, 2.3, .8)
+    model = ChannelModel(grid, .1, backend='fft')
+    loads = [np.zeros(grid.size), np.random.default_rng(54).normal(size=grid.size)]
+    responses = model.solve_columns(loads, mass=1., viscosity=.013)
+    for rhs, solved in zip(loads, responses, strict=True):
+        defect = solved.velocity + .013*model.apply_K(solved.velocity) + model.apply_G(solved.pressure) - rhs
+        residual = np.max(np.abs(defect))/(1+np.max(np.abs(rhs)))
+        divergence = np.max(np.abs(model.apply_D(solved.velocity)))
+        np.testing.assert_allclose([solved.residual, solved.divergence_inf], [residual, divergence], atol=0.)
+
+
 def test_zero_mode_mean_drive_nonzero_mode_pressure_means_and_cache():
     grid = ChannelGrid(8, 7, 1.2, .9)
     model = ChannelModel(grid, .1, backend='fft', cache_size=2)

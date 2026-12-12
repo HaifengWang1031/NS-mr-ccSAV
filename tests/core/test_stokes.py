@@ -1,8 +1,10 @@
 import numpy as np
 import pytest
+from solver.channel import ChannelGrid, ChannelModel
+from solver.mac_ns import MACNavierStokes
 from solver.mac.grid import MACGrid
 from solver.mac.operators import MACOperators
-from solver.mac.stokes import DirectStokes
+from solver.mac.stokes import DirectStokes, StokesResult
 from solver.mac.tensor_stokes import TensorStokes
 from solver.mac.wall_stokes import WallReducedStokes
 
@@ -34,6 +36,57 @@ def test_multi_rhs_and_bounded_factorization_cache():
     assert len(solver.cache)==2
     solver.solve(rhs,mass=1.,viscosity=.1)
     assert solver.factorizations==4
+
+
+@pytest.mark.parametrize('channel', [False, True])
+def test_direct_model_reports_each_column_and_keeps_batch_norms(channel):
+    model = (ChannelModel(ChannelGrid(7, 5), .1) if channel
+             else MACNavierStokes(MACGrid(7, 5), .1))
+    loads = np.random.default_rng(31).normal(size=(model.grid.size, 3)) * [0., 1., 100.]
+    responses = model.solve_columns(loads.T, mass=0., viscosity=1.)
+    batch = model.solve(loads, mass=0., viscosity=1.)
+    assert len(responses) == loads.shape[1]
+    assert model.backend.factorizations == 1
+
+    defect = model.ops.K @ batch.velocity + model.ops.G @ batch.pressure.reshape(model.grid.np, 3) - loads
+    divergence = model.ops.D @ batch.velocity
+    assert batch.residual == np.max(np.abs(defect))/(1 + np.max(np.abs(loads)))
+    assert batch.divergence_inf == np.max(np.abs(divergence))
+    for k, response in enumerate(responses):
+        residual = np.max(np.abs(defect[:, k]))/(1 + np.max(np.abs(loads[:, k])))
+        assert response.residual == residual
+        assert response.divergence_inf == np.max(np.abs(divergence[:, k]))
+
+
+@pytest.mark.parametrize('backend_type', [TensorStokes, WallReducedStokes])
+def test_matrix_free_checks_distinguish_zero_and_nonzero_columns(backend_type):
+    grid = MACGrid(11, 7, 1.4, .8)
+    model = MACNavierStokes(grid, .1, backend=backend_type(grid))
+    rhs = np.random.default_rng(18).standard_normal(grid.size)
+    columns = [rhs, np.zeros_like(rhs), 32*rhs]
+    results = model.solve_columns(columns, mass=1., viscosity=.04)
+    assert results[1].residual == results[1].divergence_inf == 0.
+    for k in (0, 2):
+        single = model.solve(columns[k], mass=1., viscosity=.04)
+        np.testing.assert_allclose(results[k].velocity, single.velocity, atol=2e-12)
+        divergence = model.physical_divergence_inf(results[k].velocity)
+        assert results[k].divergence_inf == pytest.approx(divergence, abs=2e-14)
+        assert results[k].residual == pytest.approx(single.residual, abs=2e-14)
+
+
+def test_custom_backend_can_still_return_only_batch_diagnostics():
+    grid = MACGrid(7, 5)
+    calls = []
+
+    class BatchOnly:
+        def solve(self, rhs, *, mass, viscosity):
+            calls.append(rhs.shape)
+            return StokesResult(rhs, np.zeros((grid.ny, grid.nx, rhs.shape[1])), 1e-14, 2e-14)
+
+    model = MACNavierStokes(grid, .1, backend=BatchOnly())
+    responses = model.solve_columns([np.zeros(grid.size)] * 2, mass=1., viscosity=.1)
+    assert calls == [(grid.size, 2)]
+    assert [(r.residual, r.divergence_inf) for r in responses] == [(1e-14, 2e-14)] * 2
 
 
 def test_tensor_stokes_matches_direct_for_rectangular_multi_rhs_and_limit_shifts():

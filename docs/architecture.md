@@ -143,7 +143,9 @@ FEM 的 Brinkman/Hele–Shaw 是物理模型扩展，Darcy 是独立标量参照
 自由面速度与格心温度、联合加权做功、伴随浮力与分层反馈、物理外源以及两类能量诊断。
 [温度算子](../solver/mac/temperature.py) 负责热输运、Dirichlet 扩散和带完整残差检查的
 批量 DST 移位求解。每列场响应由独立速度 Stokes 与温度 Helmholtz 拼接，默认速度后端用
-WallReducedStokes。散度只检查速度，不含温度。接受态与内存快照保留温度，原速度
+WallReducedStokes。温度的 `solve_with_residuals` 保留逐列残差，原有 `solve_columns` 返回
+批次最大残差。模型按列取热方程和动量方程残差的较大值，散度只检查速度。
+接受态与内存快照保留温度，原速度
 HDF5 记录契约不作为本模型的温度记录接口。见 [Boussinesq 说明](boussinesq.md)。
 [FourierQG](../solver/fourier/qg.py) 复用 Fourier 空间及共同 Euler、SDIRK2/3-mr-ccSAV 阶段，自身拥有两层流函数、
 位涡和移位谱块，无压力乘子。状态固定共同均值，保留斜压零模。`Momentum` adapter 用
@@ -267,13 +269,26 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
 只打印配置；计算需显式 `run --mu ...`，续算需显式 `resume --run-id ...`，
 分析入口 `python -m experiments.inverse_cascade_fig2.analyze --run-id ...` 不启动计算。
 
-- [core.py](../solver/core.py) 定义 `State`、`History`、`Trial`、`Stage` 与格式协议。
-  单步格式不改写输入状态，返回试算结果；共同推进器负责接受状态与历史记录。
+### 如何跟读一个时间步
+
+从 [固定步推进](../solver/integrate.py) 或 [自适应推进](../solver/adaptivity/controller.py) 的
+`scheme.step` 进入具体格式。先看 [普通 SDIRK3](../solver/schemes/sdirk3.py) 中的增量系数与已知项，
+再看 [三阶 SAV](../solver/schemes/sdirk3_mrsav.py) 中的标量预测与双右端。
+核对单阶段恢复公式时进入 [公共 SAV 阶段](../solver/schemes/_sav_stage.py)。
+查空间表示时沿 [Momentum](../solver/momentum.py) 到对应模型的 `solve_columns`。
+
+- [core.py](../solver/core.py) 定义 `State`、`Trial`、`Stage` 与格式协议。
+  格式只读上个接受态并返回试算结果。固定步与自适应共同使用 `Result.final` 保存当前接受态，
+  `_record_accepted` 更新阶段与诊断记录。`History` 保留供旧调用方导入。
 - [registry.py](../solver/schemes/registry.py) 是格式名称、工厂、阶数、估计器阶数、阶段数
   和根容量的归属。增加格式时修改注册信息，调用方从中取得存储容量，不按名称猜阶数。
-- [integrate.py](../solver/integrate.py) 管理固定/给定步长；[adaptivity](../solver/adaptivity/controller.py)
-  管理 I/PI 接受、拒绝、速度误差与可选标量局部缺陷或幅值控制。[schedule.py](../solver/schedule.py)
-  管理给定序列的累计节点和最近快照节点选择。
+- [固定步日程](../solver/schedule.py) 累计给定步长并选择最近快照节点。
+  [自适应日程](../solver/adaptivity/_schedule.py) 处理终点与严格输出分步。拒步取消当前分步，
+  只有接受节点进入快照候选。
+- [自适应推进器](../solver/adaptivity/controller.py) 中的 `_TrialEvaluator` 计算速度与可选标量误差、
+  CFL 和建议步长。`_Attempt` 只保存一次试步的数据。拒步使用当前 I 估计并保持上个节点的 PI 历史。
+  `_commit` 先提交接受态、下一步长和累计计数，然后依次通知 `on_accept`、`progress`、`on_advance`。
+  其中任一回调失败都返回与最新接受节点一致的失败结果。`on_attempt` 仍在提交前触发。
 - `Model` 隐藏空间布局。MAC 的交错面、Channel 的重复周期末列、Fourier 的实数输出/
   内部复系数和 FEM 的完整 P2 分量系数不能互相当作相同数组使用。
 - 移位 Stokes 缓存使用精确系数键；改变网格需要新建模型。直接、张量、recycled、PETSc
@@ -293,11 +308,17 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   见[优化说明](legendre-optimization.md#第六轮低模态压力初值)。
   大模态速度逆的单轴变换、三对角分解及单精度 Schur 融合归属
   [`_velocity_bands.py`](../solver/spectral/_velocity_bands.py)，数值接受仍归属 `TensorStokes`。
+- MAC 直接法、张量法、壁面法和 Channel 直接法共用 [ColumnNorms](../solver/mac/stokes.py)。
+  整批验收保留原归一化与阈值，分列时分别按本列载荷归一化动量残差，返回本列全散度。
+  Channel FFT 直接返回逐列检查结果。只提供批次检查的外部后端沿用批次诊断。
+  Legendre 有固定边界提升时，首列计入提升场的物理散度，齐次校正列只计算自身的物理散度。
 - 弱不可压约束残差与物理散度分别保存和检查；压力零均值按物理积分定义。自然流出压力
   不沿用封闭域规范。具体矩阵、缓存、残差及可选依赖见各模型文档。
 - `solver_gpu/mac/` 只依赖共享求解器，不被其反向导入。`CudaMAC` 拥有设备状态、
   定常面外力和显式导入/导出；`_stage_ops.py` 执行双右端、驻留标量、检查与试步摘要。
-  `SDIRK3MRSAV` 仍拥有唯一阶段循环、嵌入解和冻结因子公式。阶段场、嵌入场和 SAV
+  `SDIRK3MRSAV` 拥有唯一阶段循环，设备嵌入解沿用共享权重。三个 GPU 模型用
+  [StageSummary](../solver_gpu/_stage_arrays.py) 打包具名检查量，单次回传各阶段摘要后构造记录。
+  各模型自行判断线性响应和合成阶段是否满足其约束。阶段场、嵌入场和 SAV
   校正留在设备；CPU 运行共享 I 控制器。`EvolutionModel` 只描述推进器用到的状态/场操作，
   CPU `Model` 的空间运算接口不变。GPU 基准显式纳入 `solver_gpu/` 到来源；CPU 来源目录
   不新增它。历史记录不回写；新 `pyproject.toml` 和 `uv.lock` 仍正常进入各自的新来源。
@@ -344,10 +365,13 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
 
 ## 共享固定次数标量校正与记录
 
-solver/schemes/scalar_correction.py拥有公共标量商和固定次数1/1/2，返回校正序列、
-预测值、倒数第二次迭代处的冻结因子及最终耦合系数。各SAV格式构造自己的阶段右端、
-alpha/beta和预测值，再用同一耦合恢复速度/压力并验证冻结方程。
-动量adapter保留质量与lifting配对，校正不引入新的模型接口或Stokes求解。
+各 SAV 格式负责构造自己的阶段右端和预测值。[StageEquation](../solver/schemes/_sav_stage.py)
+保存已知系数，并定义速度、压力和标量残差的恢复公式。CPU 三种格式共用 `solve_sav_stage`，
+其中两列响应共享同一移位矩阵。动量表示负责质量与边界提升配对，三阶可选融合计算保持原有顺序。
+
+[标量校正](../solver/schemes/scalar_correction.py) 定义公共标量商和各阶每阶段固定的 1、1、2 次校正。
+速度、压力和残差使用倒数第二次迭代处的冻结因子与最终标量值。
+试步中响应内积溢出会触发数值拒步，非法格式参数仍作为输入错误报告。
 registry的n_corrections对普通格式为0、SAV为1/1/2；n_roots保留历史存储预留容量。
 
 run_support/records.py的save_scalar_corrections共用写入附加标量诊断；公共save_result
@@ -392,6 +416,11 @@ experiments/controllers.py（本地材料：`../experiments/controllers.py`） �
 | [OpenFlowModel](../solver/fem/open_flow.py) | 同一体积对流、边界 transport、对流边界能量通量与 SAV 边界功 |
 | [HeleShawModel](../solver/fem/hele_shaw.py) | MWR 系数、反应项、压力入口和可选入口动能修正；沿用开放流动装配 |
 | [FEMMomentum](../solver/fem/momentum.py) | 弱动量表示、载荷配对与求解；物理状态仍为同一速度系数 |
+
+固定边界模型在设置边界值后调用 `_cache_boundary_terms`，保存弱载荷、Riesz 系数和连续性贡献。
+`FEMModel._stokes_rhs` 只给首列加上相应表示的边界载荷，`_stokes_responses` 逐列重建完整场，
+仅单列求解缓存求积场。[线性求解](../solver/fem/stokes.py) 中的 `_Checks` 分别记录弱动量残差、
+连续性残差、压力规范和一致质量逆下的系数残差。
 
 修改物理装配时，让 Riesz 与弱载荷共用同一公式。`_nonlinear_load_with_lifting` 是弱载荷
 表示的缩放扩展点；Hele–Shaw 的 beta 在弱载荷路径中先缩放载荷，Riesz 路径保持质量逆后

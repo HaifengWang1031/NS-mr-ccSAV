@@ -1,21 +1,17 @@
-"""The seam a discretisation supplies so the two schemes are written once.
+"""Operations shared by the time integrators and the spatial discretisations.
 
-`solver/schemes/` reach a model only through the members below, which is what lets
-the same `SDIRK2` and `SDIRK2MRSAV` code drive the staggered MAC model
-(`solver/mac_ns.py`) and the spectral model (`solver/spectral/model.py`). Confirmed
-scope, migration slices and test seams: `docs/model-seam-spec.md`.
+EvolutionModel supplies the state, vector arithmetic and diagnostics needed by
+the drivers. Model adds the spatial operators used in ordinary and SAV stages.
+The Momentum adapter handles load representations and work pairings, including
+FEM weak loads and QG mass weighting. Resident SDIRK3 uses a narrower device
+interface to keep full fields off the host.
 
-Two deliberate typing choices:
-
-- Payloads that differ between realisations (the packed velocity, the pressure field,
-  the state, the trial and the stage) are typed `Any`, because the MAC model carries
-  ndarrays plus `core.State` while the spectral model carries coefficient vectors with
-  its own lifting bookkeeping. The schemes treat them as opaque values passed back to
-  the model, so the seam stays honest instead of pretending one type serves both.
-- `force` is declared as a data member rather than a method, because the models store
-  it as a callable attribute (the cavity load and the isotropic forcing both replace it
-  at run time).
+The name "velocity" in the common interface includes packed coupled fields.
+Only the spatial model knows their layout. Examples include MAC faces, spectral
+coefficients, the two MHD fields and the two QG streamfunctions. The pressure
+can be empty when the model eliminates it. The force is a replaceable callable.
 """
+
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -31,12 +27,15 @@ def stage_divergences(model: Any, velocity: Any) -> tuple[float, float]:
         model.max_abs(model.apply_D(velocity)),
     )
 
+
 class SolveResult(Protocol):
     """What a shifted Stokes solve returns: a velocity, a pressure and its own checks."""
+
     velocity: Any
     pressure: Any
     residual: float
     divergence_inf: float
+
 
 class EvolutionModel(Protocol):
     """Opaque state and field operations needed by the time drivers."""
@@ -44,7 +43,7 @@ class EvolutionModel(Protocol):
     def vector(self, state: Any) -> Any:
         """Pack a state into the model's velocity representation."""
 
-    def state(self, t: float, velocity: Any, r: float = 0.) -> Any:
+    def state(self, t: float, velocity: Any, r: float = 0.0) -> Any:
         """Build a state at time `t` from a velocity and the scalar r."""
 
     def combine(self, *terms: tuple[float, Any]) -> Any:
@@ -55,10 +54,10 @@ class EvolutionModel(Protocol):
         """
 
     def inner(self, left: Any, right: Any) -> float:
-        """Velocity-space inner product, including the cell-area weight."""
+        """Model energy pairing, which can differ from the load pairing."""
 
     def diagnostics(self, state: Any) -> dict[str, float]:
-        """Kinetic energy, modified energy, divergence, H1 seminorm and r."""
+        """Finite scalar diagnostics for this model and state."""
 
 
 def _finite_velocity(model: EvolutionModel, velocity: Any) -> bool:
@@ -76,16 +75,24 @@ class Model(EvolutionModel, Protocol):
         """Convective term N(v) on the model's velocity representation."""
 
     def nonlinear_with_lifting(self, velocity: Any) -> tuple[Any, float]:
-        """Return convection and its weak pairing with the fixed boundary lifting."""
+        """Return convection and the known boundary contribution to SAV work.
+
+        For a closed cavity this is the pairing with the fixed lifting.
+        Open flow also subtracts the convective boundary power.
+        """
 
     def apply_K(self, velocity: Any) -> Any:
-        """Positive linear dissipation operator; negative Laplacian in NS models."""
+        """Implicit spatial term, including any fixed lifting contribution."""
 
     def apply_G(self, pressure: Any) -> Any:
         """Discrete gradient: pressure to velocity."""
 
     def apply_D(self, velocity: Any) -> Any:
-        """Discrete divergence: velocity to pressure. G = -D* in the model pairing."""
+        """Continuity constraint, including any fixed boundary contribution.
+
+        For velocity-pressure models, G = -D* refers to the homogeneous
+        linear part of D in the model pairing.
+        """
 
     def physical_divergence_inf(self, velocity: Any) -> float:
         """Physical divergence diagnostic, including any boundary lifting."""
@@ -97,19 +104,32 @@ class Model(EvolutionModel, Protocol):
         """Infinity norm, used by the stage residual and divergence checks."""
 
     def solve(self, rhs: Any, *, mass: float, viscosity: float) -> SolveResult:
-        """Shifted Stokes solve: (mass*I + viscosity*K) v + G p = rhs, D v = 0."""
+        """Solve one shifted linear system with the model's boundary data.
+
+        In coefficient-form NS this is (mass*I + viscosity*K)v + Gp = rhs
+        subject to continuity. QG uses mass*M + viscosity*L without pressure.
+        """
 
     def solve_columns(self, columns: Sequence[Any], *, mass: float, viscosity: float) -> list[SolveResult]:
         """One solve per right-hand side, in the order given.
 
-        The SAV stage needs two right-hand sides sharing a matrix. A backend that can
-        batch them may do so internally and split the columns, which is bit-exact;
-        one that cannot may loop.
+        Only the first SAV response carries nonhomogeneous boundary data.
+        The remaining columns are homogeneous corrections. Backends may solve
+        all columns together. Check the backend for per-column or batch diagnostics.
         """
 
-    def stage(self, pressure: Any, residual: float, divergence_inf: float, r: float = 0.,
-              candidates: Sequence[float] = (), root_residuals: Sequence[float] = (),
-              scalar_residual: float = 0., *, continuity_residual: float = float("nan")) -> Any:
+    def stage(
+        self,
+        pressure: Any,
+        residual: float,
+        divergence_inf: float,
+        r: float = 0.0,
+        candidates: Sequence[float] = (),
+        root_residuals: Sequence[float] = (),
+        scalar_residual: float = 0.0,
+        *,
+        continuity_residual: float = float("nan"),
+    ) -> Any:
         """Build a stage record, taking ownership of any payload the model allocated."""
 
 
@@ -126,6 +146,7 @@ if TYPE_CHECKING:
     from .fourier.qg import FourierQG
     from .channel.model import ChannelModel
     from .fem.model import FEMModel
+
     _staggered_realisation: type[Model] = MACNavierStokes
     _boussinesq_realisation: type[Model] = MACBoussinesq
     _spectral_realisation: type[Model] = SpectralModel

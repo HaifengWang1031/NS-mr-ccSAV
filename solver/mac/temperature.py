@@ -53,12 +53,12 @@ def _apply_laplacian(field: Array, scale_x: float, scale_y: float) -> Array:
 
 
 @njit(cache=True)
-def _max_column_residual(
+def _column_residuals(
     solution: Array, rhs: Array, mass: float, diffusivity: float, scale_x: float, scale_y: float
-) -> float:
+) -> Array:
     """Check every cell of each original stencil equation without a defect array."""
     ncol, ny, nx = rhs.shape
-    residual = 0.0
+    residuals = np.empty(ncol, dtype=np.float64)
     for col in range(ncol):
         rhs_norm, defect_norm = 0.0, 0.0
         field = solution[col]
@@ -70,11 +70,12 @@ def _max_column_residual(
                 if diffusivity:
                     defect += diffusivity * _laplacian_at(field, j, i, scale_x, scale_y)
                 if not np.isfinite(defect) or not np.isfinite(value):
-                    return np.inf
+                    residuals.fill(np.inf)
+                    return residuals
                 defect_norm = max(defect_norm, abs(defect))
                 rhs_norm = max(rhs_norm, abs(expected))
-        residual = max(residual, defect_norm / (1 + rhs_norm))
-    return residual
+        residuals[col] = defect_norm / (1 + rhs_norm)
+    return residuals
 
 
 class TemperatureHelmholtz:
@@ -114,7 +115,12 @@ class TemperatureHelmholtz:
         return diagonal
 
     def solve_columns(self, rhs: Array, *, mass: float, diffusivity: float) -> tuple[Array, float]:
-        """Solve a batch with shape (n_rhs, ny, nx) and check each right-hand side."""
+        """Solve a batch of shape (n_rhs, ny, nx) and return its maximum relative residual."""
+        solution, residuals = self.solve_with_residuals(rhs, mass=mass, diffusivity=diffusivity)
+        return solution, float(np.max(residuals))
+
+    def solve_with_residuals(self, rhs: Array, *, mass: float, diffusivity: float) -> tuple[Array, Array]:
+        """Keep each thermal check paired with its corresponding momentum response."""
         if (not np.isfinite(mass) or not np.isfinite(diffusivity)
                 or mass < 0 or diffusivity < 0 or (mass == 0 and diffusivity == 0)):
             raise ValueError("Temperature mass and diffusivity must be finite, nonnegative and not both zero")
@@ -129,9 +135,8 @@ class TemperatureHelmholtz:
             modal *= diagonal
             solution = idstn(modal, type=2, axes=(-2, -1), norm="ortho",
                             overwrite_x=True, workers=self.fft_workers)
-        residual = float(_max_column_residual(
-            solution, rhs, mass, diffusivity, self._scale_x, self._scale_y
-        ))
+        residuals = _column_residuals(solution, rhs, mass, diffusivity, self._scale_x, self._scale_y)
+        residual = float(np.max(residuals))
         if not np.isfinite(residual) or residual > self.tolerance:
             raise RuntimeError(f"Temperature Helmholtz residual={residual:.3e}")
-        return solution, residual
+        return solution, residuals

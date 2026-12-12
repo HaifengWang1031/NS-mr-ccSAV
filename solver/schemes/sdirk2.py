@@ -1,43 +1,48 @@
-"""Incremental form of the ordinary two-stage IMEX-SDIRK2 comparator.
-
-Written against the model seam (`solver/model.py`): the stage algebra, the operator
-access and the stage records all go through the model, so the same code drives any
-discretisation that supplies the seam instead of being re-implemented per backend.
-`docs/model-seam-spec.md` records the scope and the accepted rounding shift.
-"""
+"""Two-stage incremental IMEX-SDIRK2 and the shared first-order embedded estimate."""
 from typing import Any
+
 import numpy as np
+
 from ..core import Trial
-from ..model import Model, stage_divergences
+from ..model import EvolutionModel, Model, stage_divergences
 from ..momentum import stage_momentum
 
-ETA=1-1/np.sqrt(2.)
-DELTA=-1/np.sqrt(2.)
+ETA = 1 - 1/np.sqrt(2.)
+DELTA = -1/np.sqrt(2.)
+
+
+def embedded_velocity(model: EvolutionModel, old: Any, first: Any) -> Any:
+    return model.combine((1. - 1./ETA, old), (1./ETA, first))
+
 
 class SDIRK2:
-    name='sdirk2'
+    name = 'sdirk2'
 
     def step(self, model: Model, state: Any, dt: float) -> Trial:
-        if not np.isfinite(dt) or dt<=0: raise ValueError('Invalid step size')
+        if not np.isfinite(dt) or dt <= 0:
+            raise ValueError('Invalid step size')
         momentum = stage_momentum(model)
-        old=model.vector(state)
-        nonlinear_old=momentum.nonlinear(old)
-        f0=momentum.force(state.t)
-        viscosity=model.nu*ETA*dt
-        first=momentum.solve(model.combine((1.,momentum.mass(old)),(ETA*dt,f0),(-ETA*dt,nonlinear_old)),
-                          mass=1.,viscosity=viscosity)
-        f1=momentum.force(state.t+ETA*dt)
-        n1=momentum.nonlinear(first.velocity)
-        rhs=model.combine((1.,momentum.mass(first.velocity)),(-model.nu*dt*(1-2*ETA),momentum.linear(first.velocity)),
-                          (-dt,f0),(dt*(1-DELTA),f1),(dt,nonlinear_old),(-dt*(1-DELTA),n1))
-        second=momentum.solve(rhs,mass=1.,viscosity=viscosity)
-        # The stage pressure is an increment: divided by dt. Expressed as a scaled copy
-        # so the same line works on a vector type that has no division.
-        stages=[]
-        for solved in (first,second):
-            physical_divergence,continuity=stage_divergences(model,solved.velocity)
-            stages.append(model.stage(model.combine((1./dt,solved.pressure)),solved.residual,
-                                      physical_divergence,
-                                      continuity_residual=continuity))
-        embedded=model.combine((1.-1./ETA,old),(1./ETA,first.velocity))
-        return Trial(model.state(state.t+dt,second.velocity),stages,embedded)
+        old = model.vector(state)
+        shift = model.nu*ETA*dt
+
+        n0 = momentum.nonlinear(old)
+        f0 = momentum.force(state.t)
+        rhs1 = model.combine((1., momentum.mass(old)), (ETA*dt, f0), (-ETA*dt, n0))
+        first = momentum.solve(rhs1, mass=1., viscosity=shift)
+        del rhs1
+
+        f1 = momentum.force(state.t + ETA*dt)
+        n1 = momentum.nonlinear(first.velocity)
+        rhs2 = model.combine(
+            (1., momentum.mass(first.velocity)), (-model.nu*dt*(1-2*ETA), momentum.linear(first.velocity)),
+            (-dt, f0), (dt*(1-DELTA), f1), (dt, n0), (-dt*(1-DELTA), n1),
+        )
+        second = momentum.solve(rhs2, mass=1., viscosity=shift)
+
+        stages = []
+        for solved in (first, second):
+            physical, continuity = stage_divergences(model, solved.velocity)
+            pressure = model.combine((1./dt, solved.pressure))
+            stages.append(model.stage(pressure, solved.residual, physical, continuity_residual=continuity))
+        return Trial(model.state(state.t+dt, second.velocity), stages,
+                     embedded_velocity(model, old, first.velocity))

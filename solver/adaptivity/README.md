@@ -75,11 +75,14 @@ an error-order claim. Attempts record signed `trial_r` in this mode and leave
 ## Acceptance, rejection and output nodes
 
 Under the default `min_step_policy='fail'`, a trial must have `E<=1`, finite state,
-error and diagnostics, and successful stage/root checks. A rejected trial restarts
+error and diagnostics, and successful stage and scalar checks. A rejected trial restarts
 from the last accepted state. Its shrink factor uses the current-trial I estimate
 and is capped at 0.8; rejected trials never update accepted PI histories or the
 committed SAV scalar. Repeated failure returns the accepted prefix with
-`status='failed'`.
+`status='failed'`. A zero error scale (relative tolerance alone and both
+fields zero) yields an undefined normalized error. It is rejected with a
+finite shrink factor. A positive absolute tolerance avoids this case.
+Overflow in a SAV response pairing also triggers a retry.
 
 An optional `cfl_control=(limit, rate_from_diagnostics)` checks
 `C = h * max(rate_old, rate_trial)` after an error-eligible trial and before
@@ -147,14 +150,14 @@ diagnostics and stage summaries. Use `result.accepted_steps` / `attempted_steps`
 not list lengths, for invocation counters. Explicit snapshot requests still retain
 their requested states; production streaming therefore passes no snapshot list.
 `on_attempt(record)` receives every trial before acceptance is committed.
-`on_accept(state)` and then `on_advance(result)` observe an accepted node only
+`on_accept(state)`, `progress(count, t, seconds)` and `on_advance(result)` run in that order only
 after its next-step proposal and continuation have been committed. Observer errors
 stop with a failed prefix; they never authorize accepting a numerically rejected trial.
 For normal pause, `pause_requested()` is evaluated after the accepted-node
 observers, on natural-node runs only. A true return produces `status='paused'`
 before the next trial, with the committed continuation. The terminal node still
 returns `complete`; observer exceptions still return `failed`.
-An `on_accept` or `on_advance` failure therefore returns matching state, PI history,
+A failure in any of these three post-commit callbacks returns matching state, PI history,
 next step and cumulative counters. Resume at that same node with unchanged controls.
 A pre-commit `on_attempt` failure leaves the last accepted snapshot unchanged;
 its uncommitted trial can appear in invocation attempts but not that snapshot's counters.

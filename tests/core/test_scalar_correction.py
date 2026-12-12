@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 
+from solver.adaptivity import IController, integrate_adaptive
 from solver.schemes.scalar_correction import solve_scalar_stage
 from solver.schemes.registry import make_scheme, scheme_info
 from tests.references.ode import ODEModel, State
@@ -61,3 +62,27 @@ def test_stage_counts_predictors_and_two_stokes_columns_without_root_finding(nam
 def test_two_updates_are_kept_even_when_the_first_is_exact():
     result = solve_scalar_stage(0., .1, 1., 0., 0., 0., order=3)
     assert result.values == (0., 0.) and result.factor == 1.
+
+
+def test_overflowing_response_pairing_rejects_trial_and_preserves_accepted_state():
+    # The finite ODE convection is O(1e160), so pairing it with its response overflows.
+    initial = State(0., np.array([1e80, 0.]))
+    with np.errstate(over='ignore'):
+        result = integrate_adaptive(
+            ODEModel(), make_scheme('sdirk3_mrsav'), initial, T=.2, initial_step=.1,
+            controller=IController(max_rejections=1),
+        )
+    assert result.status == 'failed'
+    assert result.final is initial and result.times == [initial.t]
+    first, retry = result.attempts
+    assert retry['step'] < first['step']
+    for attempt in result.attempts:
+        assert not attempt['accepted'] and attempt['t'] == initial.t
+        assert 'FloatingPointError' in attempt['reason']
+
+
+@pytest.mark.parametrize('invalid', [{'order': 4}, {'dt': 0.}, {'d': -1.}, {'beta': -.01}])
+def test_invalid_scalar_parameters_remain_input_errors(invalid):
+    inputs = dict(predictor=0., dt=.1, d=1., rhs=0., alpha=0., beta=0., order=3)
+    with pytest.raises(ValueError):
+        solve_scalar_stage(**(inputs | invalid))

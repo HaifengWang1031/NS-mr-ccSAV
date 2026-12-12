@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from functools import cache
+from typing import NamedTuple
 
 import cupy as cp
 import numpy as np
 from cupy.cuda import cublas
 
+from solver.core import Stage
 from solver.schemes.scalar_correction import (
     _correction_count,
     _coupling,
@@ -15,6 +17,34 @@ from solver.schemes.scalar_correction import (
     _negative_response_limit,
 )
 from solver.schemes.sdirk3_mrsav import _DeviceCorrection, _Term
+
+
+class StageSummary[T](NamedTuple):
+    """Same field order for packing device scalars and reading host floats."""
+    predictor: T
+    first: T
+    r: T
+    factor: T
+    residual: T
+    divergence: T
+    scalar_residual: T
+    stage_ok: T
+    solve_ok: T
+    solve_residual: T
+    solve_constraint: T
+    continuity: T | None = None
+
+    def pack(self) -> cp.ndarray:
+        # MAC continuity equals physical divergence. Transfer it only once.
+        return cp.stack(self[:-1] if self.continuity is None else tuple(self))
+
+
+def stage_record(s: StageSummary[float], pressure: cp.ndarray) -> Stage:
+    continuity = s.divergence if s.continuity is None else s.continuity
+    return Stage(pressure, s.residual, s.divergence, s.r,
+                 scalar_residual=s.scalar_residual, continuity_residual=continuity,
+                 correction_predictor=s.predictor, corrections=[s.first, s.r],
+                 frozen_factor=s.factor)
 
 
 def dot(left: cp.ndarray, right: cp.ndarray) -> cp.ndarray:
@@ -61,8 +91,8 @@ def correct(predictor: cp.ndarray, dt: float, d: float, rhs: cp.ndarray,
     z = predictor
     values = []
     for _ in range(_correction_count(3)):
-        factor, response, denominator = _frozen_terms(z, dt, d, beta, 3)
-        z = _frozen_quotient(rhs, dt, factor, alpha, response, denominator)
+        factor, beta_term, denominator = _frozen_terms(z, dt, d, beta, 3)
+        z = _frozen_quotient(rhs, dt, factor, alpha, beta_term, denominator)
         valid = valid & cp.isfinite(denominator) & (denominator > 0.) & cp.isfinite(z)
         values.append(z)
     coupling = _coupling(factor, z)

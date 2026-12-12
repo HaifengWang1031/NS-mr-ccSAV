@@ -16,7 +16,7 @@ from .kernels import (
     packed_divergence_vector,
 )
 from .operators import MACOperators
-from .stokes import StokesResult
+from .stokes import ColumnNorms, StokesResult
 
 
 @dataclass(frozen=True)
@@ -299,30 +299,15 @@ class TensorStokes:
                 defect += mass * velocity
         defect -= pressure_lift
         defect -= force
-        residual = float(np.max(np.abs(defect)) / (1 + np.max(np.abs(force))))
-        divergence = float(np.max(np.abs(self._divergence(velocity))))
+        norms = ColumnNorms.from_fields(defect, force, self._divergence(velocity))
         self.solve_seconds += perf_counter() - start
         self.solves += 1
         self.right_hand_sides += force.shape[1]
         self.total_iterations += sum(iterations)
         self.last_iterations = tuple(iterations)
-        if (
-            not np.isfinite(velocity).all()
-            or not np.isfinite(pressures).all()
-            or residual > self.tolerance
-            or divergence > self.tolerance * (1 + np.max(np.abs(velocity)))
-        ):
-            raise RuntimeError(f"Stokes residual={residual:.3e}, divergence={divergence:.3e}")
-        if not two_dimensional:
-            return StokesResult(
-                velocity[:, 0],
-                pressures[:, 0].reshape(self.ops.grid.ny, self.ops.grid.nx),
-                residual,
-                divergence,
-            )
-        return StokesResult(
-            velocity,
-            pressures.reshape(self.ops.grid.ny, self.ops.grid.nx, -1),
-            residual,
-            divergence,
+        grid = self.ops.grid
+        return norms.checked_result(
+            velocity, pressures.reshape(grid.ny, grid.nx, -1), batched=two_dimensional,
+            tolerance=self.tolerance, finite=bool(np.isfinite(velocity).all() and np.isfinite(pressures).all()),
+            vmax=float(np.max(np.abs(velocity))),
         )

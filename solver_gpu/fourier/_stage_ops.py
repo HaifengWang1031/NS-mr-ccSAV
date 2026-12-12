@@ -17,7 +17,7 @@ from solver.schemes.sdirk3_mrsav import (
     _Term,
 )
 
-from .._stage_arrays import correct
+from .._stage_arrays import StageSummary, correct, stage_record
 from ._nonlinear import _tiled_mhd
 from ._reductions import mhd_divergence, projected_stage_metrics, response_metrics, sav_pairings
 from ._stage_band import merge
@@ -108,13 +108,14 @@ class StageOps:
 
     def pack_loads(self, rhs: tuple[_Term, ...], convection: list[_Term]) -> cp.ndarray:
         loads = cp.empty((2, *self._model._shape), dtype=cp.complex128)
+        previous, force, *diffusion = rhs
+        full = (previous,) if self._zero_force else (previous, force)
         if self._band is None:
-            combine(*((rhs[0], *rhs[2:]) if self._zero_force else rhs), out=loads[0])
+            combine(*full, *diffusion, out=loads[0])
             combine(*convection, out=loads[1])
         else:
-            full = rhs[:1] if self._zero_force else rhs[:2]
-            if len(rhs) > 2:
-                merge(loads[0], full, rhs[2:])
+            if diffusion:
+                merge(loads[0], full, diffusion)
             else:
                 combine(*full, out=loads[0])
             merge(loads[1], (), convection)
@@ -170,22 +171,28 @@ class StageOps:
         if m._projected:
             ok &= div <= m.tolerance*(1+vmax)
         res, resp_div, resp_ok = loads.checks
-        metrics = cp.stack((predictor, correction.first, correction.r, correction.factor, mom, div, cont,
-                            scalar_residual, ok, cp.all(resp_ok), cp.max(res), cp.max(resp_div)))
-        return linear, _Pending(pressure, metrics, physical)
+        summary = StageSummary(
+            predictor=predictor, first=correction.first, r=correction.r, factor=correction.factor,
+            residual=mom, divergence=div, continuity=cont, scalar_residual=scalar_residual,
+            stage_ok=ok, solve_ok=cp.all(resp_ok), solve_residual=cp.max(res), solve_constraint=cp.max(resp_div),
+        )
+        return linear, _Pending(pressure, summary.pack(), physical)
 
     def finish(self, t: float, velocity: cp.ndarray, r: cp.ndarray, embedded: cp.ndarray,
                linear: cp.ndarray, stages: list[_Pending]) -> Trial:
         # A single scalar transfer covers the stages, without materializing pressure.
-        summary = cp.stack([cp.concatenate((s.metrics,s.div)) for s in stages]).get()
-        records = []
-        for stage, row in zip(stages, summary, strict=True):
-            predictor, first, aux, factor, mom, div, cont, scalar, ok, solved, res, resp_div = map(float, row[:12])
-            if not solved:
-                raise RuntimeError(f'CUDA Fourier momentum/divergence check failed: {res:.3e}, {resp_div:.3e}')
-            if not ok:
-                raise RuntimeError(f'CUDA Fourier SAV stage residuals {mom:.3e}, {scalar:.3e}, continuity {cont:.3e}')
-            records.append(Stage(stage.pressure, mom, div, aux, scalar_residual=scalar, continuity_residual=cont,
-                                 correction_predictor=predictor, corrections=[first,aux], frozen_factor=factor))
-        state = self._model._resident(t, velocity, records[-1].r, r, tuple(map(float, summary[-1,12:])))
+        width = stages[-1].metrics.size
+        rows = cp.stack([cp.concatenate((stage.metrics, stage.div)) for stage in stages]).get()
+        records: list[Stage] = []
+        for stage, row in zip(stages, rows, strict=True):
+            s = StageSummary(*map(float, row[:width]))
+            if not s.solve_ok:
+                raise RuntimeError(f'CUDA Fourier momentum/divergence check failed: '
+                                   f'{s.solve_residual:.3e}, {s.solve_constraint:.3e}')
+            if not s.stage_ok:
+                raise RuntimeError(f'CUDA Fourier SAV stage residuals {s.residual:.3e}, {s.scalar_residual:.3e}, '
+                                   f'continuity {s.continuity:.3e}')
+            records.append(stage_record(s, stage.pressure))
+        divergences = tuple(map(float, rows[-1, width:]))
+        state = self._model._resident(t, velocity, records[-1].r, r, divergences)
         return Trial(state, records, embedded)
