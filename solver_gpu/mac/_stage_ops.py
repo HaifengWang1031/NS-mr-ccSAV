@@ -6,10 +6,11 @@ from typing import TYPE_CHECKING, NamedTuple
 import cupy as cp
 import numpy as np
 
-from solver.core import Stage, Trial
+from solver.core import Trial
 from solver.schemes.sdirk3_mrsav import _STAGE_TOLERANCE, _DeviceCorrection, _DeviceLoads, _DeviceResponses, _Term
 
-from .._stage_arrays import StageSummary, combine, correct, dot, stage_record
+from .._stage_arrays import combine, correct, dot
+from .._stage_summary import StageSummary, checked_stage_records
 
 if TYPE_CHECKING:
     from .model import CudaMAC, _DeviceState
@@ -94,15 +95,8 @@ class StageOps:
                linear: cp.ndarray, stages: list[_PendingStage]) -> Trial:
         # No field download here, including on a trial that the controller rejects.
         rows = cp.stack([stage.metrics for stage in stages]).get()
-        records: list[Stage] = []
-        for stage, row in zip(stages, rows, strict=True):
-            s = StageSummary(*map(float, row))
-            if not s.solve_ok:
-                raise RuntimeError(f'CUDA Stokes residual={s.solve_residual:.3e}, divergence={s.solve_constraint:.3e}')
-            if not s.stage_ok:
-                raise RuntimeError(f'CUDA SAV stage residuals {s.residual:.3e}, {s.scalar_residual:.3e}, '
-                                   f'divergence {s.divergence:.3e}')
-            records.append(stage_record(s, stage.pressure))
+        records = checked_stage_records(rows, (stage.pressure for stage in stages),
+                                        backend='CUDA', constraint='divergence')
         model = self._model
         values = model._stencils.diagnostics(velocity, r, linear, stages[-1].divergence, model._force)
         state = model._resident_state(t, velocity, records[-1].r, r, values)

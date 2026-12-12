@@ -2,9 +2,18 @@
 import json
 from pathlib import Path
 import re
+import tomllib
 
 
 PROJECT = Path(__file__).resolve().parents[2]
+
+
+def test_default_type_check_includes_public_compute_and_report_commands():
+    config = tomllib.loads((PROJECT/'pyproject.toml').read_text())
+    files = set(config['tool']['mypy']['files'])
+    for tool in ('benchmark_cuda_fem', 'benchmark_solenoidal', 'report_solenoidal',
+                 'mac_restart', 'mac_restart_report'):
+        assert f'tools/{tool}.py' in files
 
 
 def test_ci_runs_locked_public_checks_without_suppressing_failures():

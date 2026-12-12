@@ -1,5 +1,18 @@
 ## 当前能力索引（2026-11-04 文档核对）
 
+2026-12-12 新增 [Legendre 逐点无散空间](docs/solenoidal.md)，保留原混合方法。
+CPU 与 CUDA 复用三阶 SAV。约化正定求解后恢复压力并检查全部动量行和散度多项式系数。
+两端默认用稀疏直接法，也可显式选用一维对角化、Woodbury 边界修正与一次残差校正。
+适用边界为齐次无滑移矩形和固定光滑多项式顶盖。见[验证与局限](docs/validation.md#solenoidal-legendre)。
+
+2026-12-12 增加 [CUDA Taylor–Hood 有限元](docs/fem.md#cuda-fem)。先覆盖封闭齐次壁，
+保留一致质量、反对称对流、全部弱连续性方程及积分零均值压力。可选环境为 `gpu-fem`，
+使用共享三阶 SAV 设备阶段接口。[验证记录](docs/validation.md#cuda-fem)区分计时、精度及适用范围。
+
+2026-12-12 增加 [MAC 联合 PI 续算验证](tools/README.md#mac-续算验证)。限定零外力方腔、
+同后端自然接受节点和 SDIRK3-mr-ccSAV。检查点由运行层保存，CUDA 模型只负责显式传输。
+验证范围与实卡数据见 [验证记录](docs/validation.md#mac-联合-pi-跨作业续算)。
+
 默认环境迁移到 Python 3.14；锁定包版本不变，更新 wheel、类型检查目标与 CI pin。
 先在独立工作树验证，待 R1 作业结束后切换主工作区；保留 3.12 环境、旧记录与冻结源码。
 核心、历史记录和可选本机后端的验证范围见 [validation](docs/validation.md#python-314-默认环境迁移)。

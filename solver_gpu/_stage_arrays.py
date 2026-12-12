@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 from functools import cache
-from typing import NamedTuple
 
 import cupy as cp
 import numpy as np
 from cupy.cuda import cublas
 
-from solver.core import Stage
 from solver.schemes.scalar_correction import (
     _correction_count,
     _coupling,
@@ -17,34 +15,6 @@ from solver.schemes.scalar_correction import (
     _negative_response_limit,
 )
 from solver.schemes.sdirk3_mrsav import _DeviceCorrection, _Term
-
-
-class StageSummary[T](NamedTuple):
-    """Same field order for packing device scalars and reading host floats."""
-    predictor: T
-    first: T
-    r: T
-    factor: T
-    residual: T
-    divergence: T
-    scalar_residual: T
-    stage_ok: T
-    solve_ok: T
-    solve_residual: T
-    solve_constraint: T
-    continuity: T | None = None
-
-    def pack(self) -> cp.ndarray:
-        # MAC continuity equals physical divergence. Transfer it only once.
-        return cp.stack(self[:-1] if self.continuity is None else tuple(self))
-
-
-def stage_record(s: StageSummary[float], pressure: cp.ndarray) -> Stage:
-    continuity = s.divergence if s.continuity is None else s.continuity
-    return Stage(pressure, s.residual, s.divergence, s.r,
-                 scalar_residual=s.scalar_residual, continuity_residual=continuity,
-                 correction_predictor=s.predictor, corrections=[s.first, s.r],
-                 frozen_factor=s.factor)
 
 
 def dot(left: cp.ndarray, right: cp.ndarray) -> cp.ndarray:

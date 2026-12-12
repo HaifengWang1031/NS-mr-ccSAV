@@ -12,11 +12,14 @@ from solver.core import Stage, State
 from solver.spectral.assembly import Space
 from solver.spectral.lifting import LidLifting
 from solver.spectral.mass import TensorMass
+from solver.spectral.solenoidal_lifting import SolenoidalLid
 
 if TYPE_CHECKING:
     import cupy as cp
 
+    from ._solenoidal import CurlStokes
     from ._stage_ops import StageOps
+    from ._stokes import Stokes
 
 Array = NDArray[np.float64]
 _DIAGNOSTICS = ('kinetic', 'modified_energy', 'divergence_inf', 'h1_seminorm_squared')
@@ -40,19 +43,15 @@ class _Solution:
     divergence_inf: float
 
 
-class CudaSpectral:
-    """FP64 Legendre model for the shared SDIRK3MRSAV scheme on one CUDA device.
+class _LegendreFields:
+    """Full velocity fields and transport shared by the two Legendre pressure spaces."""
 
-    Supply a fixed LidLifting or use homogeneous walls. A constant force is uploaded
-    once; a time-dependent callable may return a CUDA coefficient vector or a NumPy
-    vector (then explicitly copied per evaluation). Use upload_state/download_state
-    at the boundary with the CPU coefficient layout.
-    """
+    _stokes: Stokes | CurlStokes
+    _first_constraint: int
+    _extra: str
 
-    def __init__(self, space: Space, nu: float, *, force: Array | Callable[[float], Array | cp.ndarray] | None = None,
-                 dealias: int = 8, lifting: LidLifting | None = None, device: int = 0,
-                 tolerance: float = 1e-10, krylov_tolerance: float = 1e-12,
-                 max_iterations: int = 200, cache_size: int = 4) -> None:
+    def __init__(self, space: Space, nu: float, *, force: Array | Callable[[float], Array | cp.ndarray] | None,
+                 dealias: int, lifting: LidLifting | SolenoidalLid | None, device: int) -> None:
         if not np.isfinite(nu) or nu <= 0:
             raise ValueError('nu must be positive and finite')
         if (type(space.size) is not int or space.size < 1 or not np.isfinite([space.lx, space.ly]).all()
@@ -60,22 +59,21 @@ class CudaSpectral:
             raise ValueError('expected a positive Legendre size and finite positive side lengths')
         if dealias < 3:
             raise ValueError('dealias must be at least 3')
-        if lifting is not None and (type(lifting) is not LidLifting or lifting.space != space):
-            raise ValueError('lifting must be a fixed LidLifting for this Legendre space')
         if type(device) is not int or device < 0:
             raise ValueError('device must be a nonnegative CUDA device index')
         try:
             import cupy as cp
         except (ImportError, OSError) as exc:
-            raise RuntimeError('CudaSpectral requires CuPy CUDA 12; install the gpu extra') from exc
+            raise RuntimeError(f'{type(self).__name__} requires CuPy CUDA 12 and the {self._extra} extra') from exc
         try:
             count = cp.cuda.runtime.getDeviceCount()
         except cp.cuda.runtime.CUDARuntimeError as exc:
-            raise RuntimeError('CudaSpectral could not initialize the CUDA driver') from exc
+            raise RuntimeError(f'{type(self).__name__} could not initialize the CUDA driver') from exc
         if device >= count:
             raise RuntimeError(f'CUDA device {device} is unavailable ({count} visible)')
 
         self.space = space
+        self.pressure_space = space
         self.nu = float(nu)
         self.quadrature_extra = max(dealias, (3*(space.size+1)+2)//2 - space.size)
         self._cp = cp
@@ -85,20 +83,19 @@ class CudaSpectral:
         self._lifting: tuple[cp.ndarray, cp.ndarray, cp.ndarray] | None = None
         try:
             from ._quadrature import Quadrature
-            from ._stokes import Stokes
 
             with self._device:
                 self._force = (self._field(force) if force is not None and not callable(force)
                                else cp.zeros(2*self.modes, dtype=cp.float64))
-                self._stokes = Stokes(space, tolerance=tolerance, krylov_tolerance=krylov_tolerance,
-                                      max_iterations=max_iterations, cache_size=cache_size)
                 self._quadrature = Quadrature(space, self.quadrature_extra, lifting)
-                if lifting is not None:
-                    x, y, continuity = lifting.loads()
-                    weak = cp.asarray(np.concatenate((x.ravel(), y.ravel())))
-                    self._lifting = weak, cp.asarray(continuity.ravel()), self._stokes.inverse_mass(weak)
         except (ImportError, OSError) as exc:
-            raise RuntimeError('CudaSpectral could not load the CUDA 12 runtime libraries') from exc
+            raise RuntimeError(f'{type(self).__name__} could not load the CUDA 12 runtime libraries') from exc
+
+    def _set_lifting(self, lifting: LidLifting | SolenoidalLid | None) -> None:
+        if lifting is not None:
+            x, y, continuity = lifting.loads()
+            weak = self._cp.asarray(np.concatenate((x.ravel(), y.ravel())))
+            self._lifting = weak, self._cp.asarray(continuity.ravel()), self._stokes.inverse_mass(weak)
 
     @property
     def modes(self) -> int:
@@ -147,14 +144,14 @@ class CudaSpectral:
         """Export the flat zero-mean stage pressure, not a physical endpoint pressure."""
         p = stage.pressure
         if (not isinstance(p, self._cp.ndarray) or p.device.id != self._device.id
-                or p.dtype != self._cp.float64 or p.shape != (self.modes,)):
+                or p.dtype != self._cp.float64 or p.shape != (self.pressure_space.velocity_dofs,)):
             raise ValueError('expected a CUDA Legendre stage pressure on this device and space')
         with self._device:
             return p.get()
 
     def vector(self, state: _DeviceState) -> cp.ndarray:
         if not isinstance(state, _DeviceState) or state.owner is not self._owner:
-            raise ValueError('expected a device state from this CudaSpectral model')
+            raise ValueError(f'expected a device state from this {type(self).__name__} model')
         return state.velocity
 
     def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> _DeviceState:
@@ -190,12 +187,7 @@ class CudaSpectral:
 
     def _solve_load(self, load: cp.ndarray, *, mass: float, viscosity: float,
                     with_boundary_data: bool) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
-        continuity = self._cp.zeros((len(load), self.modes), dtype=self._cp.float64)
-        if with_boundary_data and self._lifting is not None:
-            weak, div, _ = self._lifting
-            load[0] -= viscosity*weak
-            continuity[0] = -div
-        return self._stokes.solve(load, continuity, mass=mass, viscosity=viscosity)
+        raise NotImplementedError
 
     def solve(self, rhs: cp.ndarray, *, mass: float, viscosity: float,
               with_boundary_data: bool = True) -> _Solution:
@@ -219,7 +211,7 @@ class CudaSpectral:
                                     for i, v in enumerate(velocity)]).get()
             result = []
             for v, p, (residual, continuity, valid), physical in zip(velocity, pressure, metrics.get(), norms, strict=True):
-                if not valid or not (max(residual, continuity) <= 100*self._stokes.tolerance):
+                if not valid or not np.isfinite(physical):
                     raise RuntimeError(f'CUDA spectral Stokes residual={residual:.3e}, continuity={continuity:.3e}')
                 result.append(_Solution(v, p, float(residual), float(physical)))
             return result
@@ -244,3 +236,108 @@ class CudaSpectral:
             k, e, h = map(float, self._cp.stack((kinetic, energy, h1)).get())
         return {'kinetic': k, 'modified_energy': e, 'divergence_inf': state.physical_divergence,
                 'h1_seminorm_squared': h, 'r': state.r}
+
+
+class CudaSpectral(_LegendreFields):
+    """FP64 Legendre model for the shared SDIRK3MRSAV scheme on one CUDA device.
+
+    Supply a fixed LidLifting or use homogeneous walls. A constant force is uploaded
+    once; a time-dependent callable may return a CUDA coefficient vector or a NumPy
+    vector (then explicitly copied per evaluation). Use upload_state/download_state
+    at the boundary with the CPU coefficient layout.
+    """
+
+    _stokes: Stokes
+    _first_constraint = 1  # The constant test is the removed pressure gauge.
+    _extra = 'gpu'
+
+    def __init__(self, space: Space, nu: float, *, force: Array | Callable[[float], Array | cp.ndarray] | None = None,
+                 dealias: int = 8, lifting: LidLifting | None = None, device: int = 0,
+                 tolerance: float = 1e-10, krylov_tolerance: float = 1e-12,
+                 max_iterations: int = 200, cache_size: int = 4) -> None:
+        if lifting is not None and (type(lifting) is not LidLifting or lifting.space != space):
+            raise ValueError('lifting must be a fixed LidLifting for this Legendre space')
+        super().__init__(space, nu, force=force, dealias=dealias, lifting=lifting, device=device)
+        try:
+            from ._stokes import Stokes
+
+            with self._device:
+                self._stokes = Stokes(space, tolerance=tolerance, krylov_tolerance=krylov_tolerance,
+                                      max_iterations=max_iterations, cache_size=cache_size)
+                self._set_lifting(lifting)
+        except (ImportError, OSError) as exc:
+            raise RuntimeError('CudaSpectral could not load the CUDA 12 runtime libraries') from exc
+
+    def _solve_load(self, load: cp.ndarray, *, mass: float, viscosity: float,
+                    with_boundary_data: bool) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+        continuity = self._cp.zeros((len(load), self.modes), dtype=self._cp.float64)
+        if with_boundary_data and self._lifting is not None:
+            weak, div, _ = self._lifting
+            load[0] -= viscosity*weak
+            continuity[0] = -div
+        return self._stokes.solve(load, continuity, mass=mass, viscosity=viscosity)
+
+
+class CudaSolenoidalSpectral(_LegendreFields):
+    """Full Legendre velocity with a curl-coordinate solve and recovered pressure.
+
+    Initial fields store the homogeneous divergence-free part of the flow. The
+    optional fixed SolenoidalLid contributes both components to the total field.
+    Use 'direct' for cuDSS or 'woodbury' for batched parity blocks on the GPU.
+    """
+
+    _stokes: CurlStokes
+    _first_constraint = 0  # Check all (n+2)^2 polynomial divergence coefficients.
+    _extra = 'gpu-fem'
+
+    def __init__(self, space: Space, nu: float, *, force: Array | Callable[[float], Array | cp.ndarray] | None = None,
+                 dealias: int = 8, lifting: SolenoidalLid | None = None, device: int = 0,
+                 tolerance: float = 1e-10, linear_solver: str = 'direct') -> None:
+        if linear_solver not in ('direct', 'woodbury'):
+            raise ValueError("linear_solver must be 'direct' or 'woodbury'")
+        self.linear_solver = linear_solver
+        if lifting is not None and (not isinstance(lifting, SolenoidalLid) or lifting.space != space):
+            raise ValueError('Expected a SolenoidalLid on the same space')
+        if space.size < 3:
+            raise ValueError('Expected at least 3 Legendre velocity modes per direction')
+        super().__init__(space, nu, force=force, dealias=dealias, lifting=lifting, device=device)
+        self.pressure_space = Space(space.size+2, space.lx, space.ly)
+        self._closed = False
+        try:
+            from ._solenoidal import CurlStokes
+
+            with self._device:
+                self._stokes = CurlStokes(space, tolerance, linear_solver)
+                self._set_lifting(lifting)
+        except (ImportError, OSError) as exc:
+            raise RuntimeError('CudaSolenoidalSpectral requires the gpu-fem extra') from exc
+
+    def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> _DeviceState:
+        if not np.isfinite([t, r]).all():
+            raise ValueError('Expected finite time and scalar')
+        state = super().state(t, velocity, r)
+        cp = self._cp
+        with self._device:
+            magnitude = cp.max(cp.abs(state.velocity))
+            divergence = cp.max(cp.abs(self._stokes.divergence(state.velocity)))
+            if not bool(cp.isfinite(magnitude) & (divergence <= self._stokes.tolerance*(1.+magnitude))):
+                raise ValueError('Expected a finite divergence-free velocity')
+        return state
+
+    def _solve_load(self, load: cp.ndarray, *, mass: float, viscosity: float,
+                    with_boundary_data: bool) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+        if self._closed:
+            raise RuntimeError('CudaSolenoidalSpectral solver was closed')
+        if with_boundary_data and self._lifting is not None:
+            load[0] -= viscosity*self._lifting[0]
+        return self._stokes.solve(load, mass=mass, viscosity=viscosity)
+
+    def performance_metrics(self) -> dict[str, int]:
+        system = self._stokes.reduced
+        return dict(stokes_factorizations=system.factorizations, stokes_solves=system.solves)
+
+    def close(self) -> None:
+        """Release the linear solver resources owned by this model."""
+        with self._device:
+            self._stokes.reduced.close()
+        self._closed = True

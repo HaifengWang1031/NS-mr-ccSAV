@@ -20,6 +20,18 @@ or step-doubling estimator. The five current spatial Models are no-slip MAC,
 Legendre, doubly periodic Fourier, Channel MAC, and Taylor–Hood P2/P1 FEM.
 Experiment-specific choices can be narrower than the common solver API.
 
+Legendre now has two velocity spaces. The opt-in [curl space](solenoidal.md) requires
+at least three modes per axis. It retains the packed velocity layout but changes the
+initial projection, continuity rows, lid and pressure layout. The original mixed model
+and its defaults are unchanged. CPU shares the ordinary stage interface. CUDA uses
+the resident SDIRK3-mr-ccSAV path and the cuDSS environment. The original mixed
+experiment readers cannot infer a curl-space pressure layout from velocity shape.
+Both curl models accept `linear_solver='direct'` (default) or `'woodbury'`. The latter
+uses one-dimensional eigenvectors, an exact low-rank boundary correction and one
+linear refinement per right-hand-side batch. The same trial checks, pressure gauge,
+SAV corrections and adaptive controller apply to both. CUDA uses the cuSOLVER
+and cuBLAS libraries from the optional `gpu-fem` environment.
+
 MACBoussinesq extends the closed rectangular MAC model to stable, linearly
 stratified perturbations with homogeneous Dirichlet velocity and temperature.
 The explicit load combines both transports with the adjoint buoyancy and
@@ -46,6 +58,20 @@ no-slip rectangular MAC model, not a new space or time scheme. Its initial
 qualification is single-device CUDA FP64, constant face force, shared
 `SDIRK3MRSAV` with fixed/prescribed steps or joint I adaptivity, and explicit
 state and stage-pressure export. See [ADR 0003](adr/0003-gpu-resident-mac.md).
+
+The [MAC restart check](../tools/README.md#mac-续算验证) adds joint PI control
+for an unforced square cavity. It pauses on accepted natural nodes, saves full
+FP64 faces, the SAV scalar and controller state, and resumes on the same backend.
+The reference comparison includes rejected attempts. The check covers a planned
+process restart, with no guarantee of power-loss recovery or compatibility
+between different environments.
+
+The optional [CudaFEM](fem.md#cuda-fem) uses FP64 on one GPU with a closed,
+homogeneous Dirichlet Taylor–Hood P2/P1 space on affine triangles. It shares
+the SDIRK3-mr-ccSAV stage loop and adaptive controller. The consistent mass,
+skew weak convection, all continuity rows and the pressure integral remain
+part of the verification. Physical quadrature divergence is reported separately.
+The CPU implementation retains the broader boundary and time scheme support.
 
 See the [current capability table](../README.md#当前算法与支持范围),
 [architecture](architecture.md), [registry](../solver/schemes/registry.py), and

@@ -1,0 +1,143 @@
+"""Resident curl-coordinate solves and full Legendre pressure recovery."""
+from __future__ import annotations
+
+from math import isfinite
+from typing import TYPE_CHECKING
+from weakref import finalize
+
+import cupy as cp
+import numpy as np
+from cupyx.scipy.sparse import csr_matrix
+
+from solver.spectral.assembly import Space
+from solver.spectral.solenoidal import SolenoidalStokes
+from solver.spectral.solenoidal_pressure import PressureRecovery
+
+from .._stage_arrays import combine
+from ._helmholtz import MassInverse
+from ._stokes import VelocityForms
+
+if TYPE_CHECKING:
+    from nvmath.sparse.advanced import DirectSolver
+
+    from ._woodbury import WoodburySolver
+
+
+class _ReducedSystem:
+    """One symbolic analysis and the most recent diagonally scaled SPD factor."""
+
+    def __init__(self, host: SolenoidalStokes) -> None:
+        from nvmath.sparse import advanced
+
+        self._cudss = advanced
+        mass, stiffness = host.reduced_mass.tocsr(), host.reduced_stiffness.tocsr()
+        # A shift can cancel an entry. Keep the union of the two CSR graphs.
+        graph = abs(mass) + abs(stiffness)
+        graph.sort_indices()
+        rows = np.repeat(np.arange(graph.shape[0], dtype=np.int32), np.diff(graph.indptr))
+        self._matrix = csr_matrix(graph)
+        self._rows = cp.asarray(rows)
+        self._mass = cp.asarray(np.asarray(mass[rows, graph.indices]).ravel())
+        self._stiffness = cp.asarray(np.asarray(stiffness[rows, graph.indices]).ravel())
+        self._dm = cp.asarray(mass.diagonal())
+        self._dk = cp.asarray(stiffness.diagonal())
+        self._rhs = cp.empty((graph.shape[0], 2), dtype=cp.float64, order='F')
+        self._key: tuple[float, float] | None = None
+        self._solver: DirectSolver | None = None
+        self._free: finalize | None = None
+        self.factorizations = 0
+        self.solves = 0
+
+    def close(self) -> None:
+        if self._free is not None:
+            self._free()
+
+    def solve(self, rhs: cp.ndarray, mass: float, viscosity: float) -> cp.ndarray:
+        if self._free is not None and not self._free.alive:
+            raise RuntimeError('CUDA solenoidal Stokes solver was closed')
+        if self._key != (mass, viscosity):
+            self._key = None
+            self._scale = 1./cp.sqrt(mass*self._dm + viscosity*self._dk)
+            combine((mass, self._mass), (viscosity, self._stiffness), out=self._matrix.data)
+            self._matrix.data *= self._scale[self._rows]*self._scale[self._matrix.indices]
+            if self._solver is None:
+                options = {'sparse_system_type': self._cudss.DirectSolverMatrixType.SPD}
+                self._solver = self._cudss.DirectSolver(self._matrix, self._rhs, options=options)
+                self._free = finalize(self, self._solver.free)
+                self._solver.plan()
+            self._solver.factorize()
+            self.factorizations += 1
+            self._key = mass, viscosity
+
+        assert self._solver is not None
+        # The SAV stage is exactly one pair. Public solves may have any number of columns.
+        result = cp.empty_like(rhs, order='F')
+        scale = self._scale[:, None]
+        for start in range(0, rhs.shape[1], 2):
+            columns = rhs[:, start:start+2]
+            count = columns.shape[1]
+            if count == 1:
+                self._rhs[:, 1] = 0.
+            cp.multiply(scale, columns, out=self._rhs[:, :count])
+            solution = self._solver.solve()
+            cp.multiply(scale, solution[:, :count], out=result[:, start:start+2])
+            self.solves += 1
+        return result
+
+
+class CurlStokes(VelocityForms):
+    """Restrict only the linear solve to the exact polynomial divergence kernel."""
+
+    def __init__(self, space: Space, tolerance: float, linear_solver: str = 'direct') -> None:
+        host = SolenoidalStokes(space, tolerance=tolerance)
+        super().__init__(space)
+        self.tolerance = tolerance
+        self._mass_inverse = MassInverse(space)
+        self._pressure = PressureRecovery(space, xp=cp)
+        self._z = csr_matrix(host.Z)
+        self._zt = csr_matrix(host.Z.T.tocsr())
+        self._d = csr_matrix(host.D)
+        self._dt = csr_matrix(host.D.T.tocsr())
+        self.reduced: _ReducedSystem | WoodburySolver
+        self._refine = linear_solver == 'woodbury'
+        if self._refine:
+            from ._woodbury import WoodburySolver
+
+            self.reduced = WoodburySolver(space)
+        else:
+            self.reduced = _ReducedSystem(host)
+
+    def inverse_mass(self, load: cp.ndarray) -> cp.ndarray:
+        return self._mass_inverse.apply(load)
+
+    def divergence(self, velocity: cp.ndarray) -> cp.ndarray:
+        return (self._d @ velocity.T).T
+
+    def gradient(self, pressure: cp.ndarray) -> cp.ndarray:
+        return -(self._dt @ (pressure*self._pressure.weights).T).T
+
+    def solve(self, load: cp.ndarray, *, mass: float,
+              viscosity: float) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+        if (not isfinite(mass) or not isfinite(viscosity) or mass < 0. or viscosity < 0.
+                or max(mass, viscosity) == 0.):
+            raise ValueError('Require finite mass, viscosity >= 0 and at least one nonzero')
+        rhs = self._zt @ load.T
+        coefficients = self.reduced.solve(rhs, mass, viscosity)
+        velocity = cp.ascontiguousarray((self._z @ coefficients).T)
+        defect = self._momentum(velocity, mass, viscosity) - load
+        if self._refine:
+            # One correction with the same factors, using the true projected defect.
+            coefficients -= self.reduced.solve(self._zt @ defect.T, mass, viscosity)
+            velocity = cp.ascontiguousarray((self._z @ coefficients).T)
+            defect = self._momentum(velocity, mass, viscosity) - load
+        pressure = self._pressure.recover(defect)
+
+        # Check both the curl tests and every original momentum row after recovery.
+        projected = cp.max(cp.abs(self._zt @ defect.T), axis=0)/(1+cp.max(cp.abs(rhs), axis=0))
+        full = cp.max(cp.abs(defect + self.gradient(pressure)), axis=1)/(1+cp.max(cp.abs(load), axis=1))
+        residual = cp.maximum(projected, full)
+        divergence = cp.max(cp.abs(self.divergence(velocity)), axis=1)
+        norm = cp.max(cp.abs(velocity), axis=1)
+        valid = (cp.isfinite(norm) & cp.isfinite(pressure).all(axis=1)
+                 & (residual <= self.tolerance) & (divergence <= self.tolerance*(1.+norm)))
+        return velocity, pressure, cp.stack((residual, divergence, valid), axis=1)

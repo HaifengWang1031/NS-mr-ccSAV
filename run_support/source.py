@@ -4,7 +4,7 @@ Core provenance never discovers local research implicitly. Callers must name the
 files or Python directories that determine their task. Paths are relative to the
 source root; missing, empty or escaping inventories fail closed.
 """
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import hashlib
 import importlib.metadata
 import os
@@ -53,9 +53,12 @@ def source_files(*, root: Path = PROJECT,
     Directories contribute Python files only; explicit files may also capture
     task data/configuration. The recorded inventory uses portable relative names.
     """
-    root = root.resolve()
+    return _collect_files(root.resolve(), (*ENVIRONMENT_FILES, *CORE_SOURCE_DIRS, *task_paths))
+
+
+def _collect_files(root: Path, names: Sequence[str | Path]) -> tuple[Path, ...]:
     files: set[Path] = set()
-    for name in (*ENVIRONMENT_FILES, *CORE_SOURCE_DIRS, *task_paths):
+    for name in names:
         path = _source_path(root, root/name)
         if name in ENVIRONMENT_FILES and not path.is_file():
             raise ValueError(f'Missing source file: {name}')
@@ -117,16 +120,76 @@ def provenance(*, root: Path = PROJECT,
     The source root's absolute location does not enter the code fingerprint.
     """
     root = root.resolve()
-    inventory = {path.relative_to(root).as_posix(): digest(path)
-                 for path in source_files(root=root, task_paths=task_paths)}
+    paths = source_files(root=root, task_paths=task_paths)
+    return _provenance({path.relative_to(root).as_posix(): path for path in paths})
+
+
+def source_fingerprint(inventory: Mapping[str, str]) -> str:
+    """Hash a schema-2 inventory, including when only the saved manifest is available."""
     hasher = hashlib.sha256(b'explicit-source-v2\0')
-    for name, checksum in inventory.items():
+    for name, checksum in sorted(inventory.items()):
         hasher.update(f'{name}\0{checksum}\n'.encode())
+    return hasher.hexdigest()
+
+
+def _provenance(files: dict[str, Path]) -> dict[str, Any]:
+    inventory = {name: digest(path) for name, path in sorted(files.items())}
     environment = _environment()
     environment['packages'].update({name: importlib.metadata.version(name)
                                     for name in ('scikit-fem', 'pymetis')})
     return {'source_schema': 2, 'source_files': inventory,
-            'code_sha256': hasher.hexdigest(), **environment}
+            'code_sha256': source_fingerprint(inventory), **environment}
+
+
+def _cuda_environment() -> dict[str, Any]:
+    import cupy as cp
+
+    versions: dict[str, str | None] = {}
+    for name in ('cupy-cuda12x', 'nvmath-python', 'nvidia-cublas-cu12', 'nvidia-cudss-cu12',
+                 'nvidia-cusparse-cu12', 'nvidia-cusolver-cu12', 'nvidia-cufft-cu12'):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+    runtime = cp.cuda.runtime
+    device = runtime.getDeviceProperties(runtime.getDevice())
+    return dict(driver=runtime.driverGetVersion(), runtime=runtime.runtimeGetVersion(),
+                gpu=device['name'].decode(), sms=device['multiProcessorCount'],
+                cupy=cp.__version__, packages=versions, mps=os.getenv('CUDA_MPS_ACTIVE_THREAD_PERCENTAGE'))
+
+
+def benchmark_provenance(entry: Path, *, cuda: bool) -> dict[str, Any]:
+    """Fingerprint an imported benchmark, including a job overlay next to ../src.
+
+    The environment belongs to the solver checkout. A job may supply its own
+    tools and run_support packages. Use their actual roots with portable names.
+    Job IDs and host names belong to individual blocks, never to restart identity.
+    """
+    import solver
+
+    root = Path(solver.__file__).parents[1].resolve()
+    entry = entry.absolute()
+    if entry.parent.name != 'tools' or entry.suffix != '.py':
+        raise ValueError(f'Expected a tools/*.py benchmark entry: {entry}')
+    tool_root = entry.parents[1].resolve()
+    for origin in (tool_root, PROJECT):
+        if origin != root and (root.name != 'src' or origin.parent != root.parent):
+            raise ValueError(f'Unexpected benchmark package root: {origin}')
+    packages = ['solver']
+    if cuda:
+        import solver_gpu
+        if Path(solver_gpu.__file__).resolve().parents[1] != root:
+            raise ValueError('CUDA and CPU solvers must use the same checkout')
+        packages.append('solver_gpu')
+    files: dict[str, Path] = {}
+    for origin, names in ((root, (*ENVIRONMENT_FILES, *packages)), (PROJECT, ('run_support',)),
+                          (tool_root, ('tools/__init__.py', f'tools/{entry.name}'))):
+        for path in _collect_files(origin, names):
+            files[path.relative_to(origin).as_posix()] = path
+    source = _provenance(files)
+    if cuda:
+        source['cuda'] = _cuda_environment()
+    return source
 
 
 def legacy_provenance(*, root: Path = PROJECT) -> dict[str, Any]:

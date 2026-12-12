@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import cupy as cp
 import numpy as np
 
-from solver.core import Stage, Trial
+from solver.core import Trial
 from solver.schemes.sdirk3 import C, DHAT
 from solver.schemes.sdirk3_mrsav import (
     _STAGE_TOLERANCE,
@@ -17,7 +17,8 @@ from solver.schemes.sdirk3_mrsav import (
     _Term,
 )
 
-from .._stage_arrays import StageSummary, correct, stage_record
+from .._stage_arrays import correct
+from .._stage_summary import StageSummary, checked_stage_records
 from ._nonlinear import _tiled_mhd
 from ._reductions import mhd_divergence, projected_stage_metrics, response_metrics, sav_pairings
 from ._stage_band import merge
@@ -183,16 +184,8 @@ class StageOps:
         # A single scalar transfer covers the stages, without materializing pressure.
         width = stages[-1].metrics.size
         rows = cp.stack([cp.concatenate((stage.metrics, stage.div)) for stage in stages]).get()
-        records: list[Stage] = []
-        for stage, row in zip(stages, rows, strict=True):
-            s = StageSummary(*map(float, row[:width]))
-            if not s.solve_ok:
-                raise RuntimeError(f'CUDA Fourier momentum/divergence check failed: '
-                                   f'{s.solve_residual:.3e}, {s.solve_constraint:.3e}')
-            if not s.stage_ok:
-                raise RuntimeError(f'CUDA Fourier SAV stage residuals {s.residual:.3e}, {s.scalar_residual:.3e}, '
-                                   f'continuity {s.continuity:.3e}')
-            records.append(stage_record(s, stage.pressure))
+        records = checked_stage_records(rows[:, :width], (stage.pressure for stage in stages),
+                                        backend='CUDA Fourier', equation='momentum', constraint='divergence')
         divergences = tuple(map(float, rows[-1, width:]))
         state = self._model._resident(t, velocity, records[-1].r, r, divergences)
         return Trial(state, records, embedded)

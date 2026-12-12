@@ -26,6 +26,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 import numpy as np
+import scipy.sparse as sp
 from numba import njit
 from numpy.typing import NDArray
 from ..core import Stage, State
@@ -33,7 +34,7 @@ from ..model import SolveResult
 from .assembly import Space
 from .mass import TensorMass
 from .lifting import LidLifting
-from .quadrature import QuadraturePlan
+from .quadrature import QuadratureCache, QuadraturePlan
 from .stokes import SpectralStokes
 
 Array = NDArray[np.float64]
@@ -82,11 +83,15 @@ class SpectralSolution:
     divergence_inf: float
 
 
-class SpectralModel:
-    def __init__(self, space: Space, nu: float, *, force: Callable[[float], Array] | None = None,
-                 tolerance: float = 1e-10, cache_size: int = 4, dealias: int = 8,
-                 lifting: Any = None, stokes_backend: str = 'direct',
-                 krylov_tolerance: float = 1e-12, max_iterations: int = 200) -> None:
+class _LegendreFields:
+    """Velocity coefficients, quadrature and transport common to both pressure spaces."""
+
+    mass: sp.csr_matrix
+    stiffness: sp.csr_matrix
+    _quadrature: QuadratureCache
+
+    def __init__(self, space: Space, nu: float, *, force: Callable[[float], Array] | None,
+                 dealias: int, lifting: Any) -> None:
         if not np.isfinite(nu) or nu <= 0:
             raise ValueError('nu must be positive and finite')
         if dealias < 3:
@@ -94,18 +99,6 @@ class SpectralModel:
         self.space = space
         self.nu = nu
         self.dealias = dealias
-        self.stokes: SpectralStokes
-        if stokes_backend == 'direct':
-            self.stokes = SpectralStokes(space, tolerance=tolerance, cache_size=cache_size)
-        elif stokes_backend == 'tensor':
-            from .tensor_stokes import TensorStokes
-            self.stokes = TensorStokes(space, tolerance=tolerance, cache_size=cache_size,
-                                       krylov_tolerance=krylov_tolerance, max_iterations=max_iterations)
-        else:
-            raise ValueError('Unknown spectral Stokes backend')
-        self.mass, self.stiffness = self.stokes.mass, self.stokes.stiffness
-        self.divergence_x, self.divergence_y = self.stokes.divergence_x, self.stokes.divergence_y
-        self._quadrature = self.stokes.quadrature
         self._mass_factorization: TensorMass | None = None
         # A nonzero wall value is carried by a known field whose loads are constant in
         # time, so they are assembled once and folded into every solve. See lifting.py.
@@ -133,9 +126,6 @@ class SpectralModel:
 
     def zero_velocity(self) -> Array:
         return np.zeros(2 * self.modes)
-
-    def zero_pressure(self) -> Array:
-        return np.zeros(self.modes)
 
     # --- the seam
 
@@ -177,26 +167,8 @@ class SpectralModel:
             out[modes:] += self._mass_solve(self._lifting[1].reshape(-1))
         return out
 
-    def apply_G(self, pressure: Array) -> Array:
-        """The gradient in the field representation, M^-1 G with G = -D^T, per component."""
-        return np.concatenate([self._mass_solve(-(self.divergence_x.T @ pressure)),
-                               self._mass_solve(-(self.divergence_y.T @ pressure))])
-
     def apply_D(self, velocity: Array) -> Array:
-        """Weak divergence of the *total* field over the constrained pressure modes.
-
-        With a lifting the interior unknown satisfies `div w = -div g`, so the constraint
-        residual reported to the schemes is the physical one, `div w + div g`. The constant
-        pressure mode is the removed gauge, so its row is excluded: for a homogeneous field
-        it vanishes anyway, because the basis carries no flux through the walls, but with a
-        lid it would hold the cavity's net flux, which this formulation deliberately does
-        not impose. What the schemes gate on is the residual `solve` actually enforces.
-        """
-        modes = self.modes
-        constraint = self.divergence_x @ velocity[:modes] + self.divergence_y @ velocity[modes:]
-        if self._lifting is not None:
-            constraint = constraint + self._lifting[2].reshape(-1)
-        return constraint[1:]
+        raise NotImplementedError
 
     def physical_divergence_inf(self, velocity: Array) -> float:
         size = self.space.size
@@ -325,6 +297,79 @@ class SpectralModel:
                 divergence = divergence + self.lifting.samples(plan.x, plan.y)[3]
         return float(np.max(np.abs(divergence)))
 
+    def stage(self, pressure: Array, residual: float, divergence_inf: float, r: float = 0.,
+              candidates: Sequence[float] = (), root_residuals: Sequence[float] = (),
+              scalar_residual: float = 0., *, continuity_residual: float = float("nan")) -> Stage:
+        return Stage(np.asarray(pressure), residual, divergence_inf, r, list(candidates),
+                     list(root_residuals), scalar_residual, continuity_residual)
+
+    def diagnostics(self, state: State) -> dict[str, float]:
+        """Physical diagnostics of the *total* field, integrated by Gauss quadrature.
+
+        For a field in the space these integrals equal the mass-matrix forms exactly, so
+        this is a physical-space rewrite rather than an approximation; with a lifting it is
+        also the only form that includes the boundary values.
+        """
+        velocity = self.vector(state)
+        plan = self._quadrature.get(self.quadrature_extra)
+        u, v, du_dx, du_dy, dv_dx, dv_dy = self._sample_velocity(velocity, plan)
+        weight = plan.weight
+        kinetic = .5 * float(np.sum(weight * (u ** 2 + v ** 2)))
+        return {'kinetic': kinetic, 'modified_energy': kinetic + .5 * (state.r - 1) ** 2,
+                'divergence_inf': float(np.max(np.abs(du_dx + dv_dy))),
+                'h1_seminorm_squared': float(np.sum(weight * (du_dx ** 2 + du_dy ** 2
+                                                              + dv_dx ** 2 + dv_dy ** 2))),
+                'r': state.r}
+
+    def close(self) -> None:
+        self._quadrature.clear()
+        self._lid_samples = None
+        self._mass_factorization = None
+
+
+class SpectralModel(_LegendreFields):
+    def __init__(self, space: Space, nu: float, *, force: Callable[[float], Array] | None = None,
+                 tolerance: float = 1e-10, cache_size: int = 4, dealias: int = 8,
+                 lifting: Any = None, stokes_backend: str = 'direct',
+                 krylov_tolerance: float = 1e-12, max_iterations: int = 200) -> None:
+        super().__init__(space, nu, force=force, dealias=dealias, lifting=lifting)
+        self.stokes: SpectralStokes
+        if stokes_backend == 'direct':
+            self.stokes = SpectralStokes(space, tolerance=tolerance, cache_size=cache_size)
+        elif stokes_backend == 'tensor':
+            from .tensor_stokes import TensorStokes
+            self.stokes = TensorStokes(space, tolerance=tolerance, cache_size=cache_size,
+                                       krylov_tolerance=krylov_tolerance, max_iterations=max_iterations)
+        else:
+            raise ValueError('Unknown spectral Stokes backend')
+        self.mass, self.stiffness = self.stokes.mass, self.stokes.stiffness
+        self.divergence_x, self.divergence_y = self.stokes.divergence_x, self.stokes.divergence_y
+        self._quadrature = self.stokes.quadrature
+
+    def zero_pressure(self) -> Array:
+        return np.zeros(self.modes)
+
+    def apply_G(self, pressure: Array) -> Array:
+        """The gradient in the field representation, M^-1 G with G = -D^T, per component."""
+        return np.concatenate([self._mass_solve(-(self.divergence_x.T @ pressure)),
+                               self._mass_solve(-(self.divergence_y.T @ pressure))])
+
+    def apply_D(self, velocity: Array) -> Array:
+        """Weak divergence of the *total* field over the constrained pressure modes.
+
+        With a lifting the interior unknown satisfies `div w = -div g`, so the constraint
+        residual reported to the schemes is the physical one, `div w + div g`. The constant
+        pressure mode is the removed gauge, so its row is excluded: for a homogeneous field
+        it vanishes anyway, because the basis carries no flux through the walls, but with a
+        lid it would hold the cavity's net flux, which this formulation deliberately does
+        not impose. What the schemes gate on is the residual `solve` actually enforces.
+        """
+        modes = self.modes
+        constraint = self.divergence_x @ velocity[:modes] + self.divergence_y @ velocity[modes:]
+        if self._lifting is not None:
+            constraint = constraint + self._lifting[2].reshape(-1)
+        return constraint[1:]
+
     def solve(self, rhs: Array, *, mass: float, viscosity: float, with_boundary_data: bool = True) -> SolveResult:
         """Solve the shifted Stokes problem for a forcing given in the field representation.
 
@@ -378,35 +423,9 @@ class SpectralModel:
                                  self._divergence_inf(s.velocity_x, s.velocity_y, with_lifting=index == 0))
                 for index, s in enumerate(solutions)]
 
-    def stage(self, pressure: Array, residual: float, divergence_inf: float, r: float = 0.,
-              candidates: Sequence[float] = (), root_residuals: Sequence[float] = (),
-              scalar_residual: float = 0., *, continuity_residual: float = float("nan")) -> Stage:
-        return Stage(np.asarray(pressure), residual, divergence_inf, r, list(candidates),
-                     list(root_residuals), scalar_residual, continuity_residual)
-
-    def diagnostics(self, state: State) -> dict[str, float]:
-        """Physical diagnostics of the *total* field, integrated by Gauss quadrature.
-
-        For a field in the space these integrals equal the mass-matrix forms exactly, so
-        this is a physical-space rewrite rather than an approximation; with a lifting it is
-        also the only form that includes the boundary values.
-        """
-        velocity = self.vector(state)
-        plan = self._quadrature.get(self.quadrature_extra)
-        u, v, du_dx, du_dy, dv_dx, dv_dy = self._sample_velocity(velocity, plan)
-        weight = plan.weight
-        kinetic = .5 * float(np.sum(weight * (u ** 2 + v ** 2)))
-        return {'kinetic': kinetic, 'modified_energy': kinetic + .5 * (state.r - 1) ** 2,
-                'divergence_inf': float(np.max(np.abs(du_dx + dv_dy))),
-                'h1_seminorm_squared': float(np.sum(weight * (du_dx ** 2 + du_dy ** 2
-                                                              + dv_dx ** 2 + dv_dy ** 2))),
-                'r': state.r}
-
     def close(self) -> None:
         self.stokes.cache.clear()
-        self._quadrature.clear()
-        self._lid_samples = None
-        self._mass_factorization = None
+        super().close()
 
 
 if TYPE_CHECKING:

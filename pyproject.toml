@@ -22,6 +22,14 @@ gpu = [
     "nvidia-cuda-runtime-cu12==12.9.79; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "nvidia-cufft-cu12==11.4.1.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
+gpu-fem = [
+    "cupy-cuda12x==14.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "cuda-toolkit[cublas,cudart,cufft,cusolver,nvrtc]==12.9.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "cuda-bindings>=12.9,<13; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvmath-python==1.1.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cudss-cu12==1.0.0.35; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cusparse-cu12==12.5.10.65; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 pardiso = [
     "pypardiso==0.4.7; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "mkl==2026.2.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
@@ -33,6 +41,10 @@ multigrid = [
     "petsc4py==3.25.5",
 ]
 
+[tool.uv]
+# cuDSS uses the toolkit's cuBLAS pin. Preserve the original GPU environment.
+conflicts = [[{ extra = "gpu" }, { extra = "gpu-fem" }]]
+
 [dependency-groups]
 dev = ["pytest>=7", "mypy>=1.10", "threadpoolctl>=3"]
 notebook = ["ipykernel>=6.29", "nbclient>=0.10", "nbformat>=5.10"]
@@ -42,4 +54,10 @@ testpaths = ["tests"]
 python_version = "3.14"
 ignore_missing_imports = true
 check_untyped_defs = true
-files = ["solver", "solver_gpu", "run_support", "postprocess", "tools/__init__.py", "tools/plot_speed_snapshots.py", "tools/worktree_check.py", "tests/references", "tests/core_distribution.py", "tests/core_requirements.py"]
+files = [
+    "solver", "solver_gpu", "run_support", "postprocess",
+    "tools/__init__.py", "tools/plot_speed_snapshots.py", "tools/worktree_check.py",
+    "tools/benchmark_cuda_fem.py", "tools/benchmark_solenoidal.py",
+    "tools/mac_restart.py", "tools/mac_restart_report.py", "tools/report_solenoidal.py",
+    "tests/references", "tests/core_distribution.py", "tests/core_requirements.py",
+]

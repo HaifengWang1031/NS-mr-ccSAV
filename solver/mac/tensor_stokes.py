@@ -192,34 +192,10 @@ class TensorStokes:
         result -= _column_means(result)
         return result[:, 0] if vector_input else result
 
-    def solve(self, rhs: Array, *, mass: float, viscosity: float) -> StokesResult:
-        if (
-            not np.isfinite([mass, viscosity]).all()
-            or min(mass, viscosity) < 0
-            or mass + viscosity <= 0
-        ):
-            raise ValueError("Require mass,viscosity >= 0 and nonzero total")
-        if (
-            rhs.ndim not in (1, 2)
-            or rhs.shape[0] != self.ops.grid.size
-            or not np.isfinite(rhs).all()
-        ):
-            raise ValueError("Invalid Stokes RHS")
-
-        start = perf_counter()
-        two_dimensional = rhs.ndim == 2
-        force = (
-            np.asarray(rhs, dtype=float)
-            if two_dimensional
-            else np.asarray(rhs, dtype=float)[:, None]
-        )
-        u_shift = mass + viscosity * self._u_basis.eigenvalues
-        v_shift = mass + viscosity * self._v_basis.eigenvalues
-        inverse_force = self._velocity_inverse(force, u_shift, v_shift)
-        pressure_rhs = -self._divergence(inverse_force)
-        del inverse_force
-        pressure_rhs -= pressure_rhs.mean(axis=0)
-
+    def _pressure_operators(
+        self, mass: float, viscosity: float, u_shift: Array, v_shift: Array,
+    ) -> tuple[LinearOperator, LinearOperator]:
+        """Build the mean-zero Schur action and the preconditioner for this shift."""
         def schur_action(pressure: Array) -> Array:
             mean_zero = pressure - _column_means(pressure)
             lifted = self._divergence_transpose(mean_zero)
@@ -255,9 +231,15 @@ class TensorStokes:
                 matvec=lambda pressure: precondition(pressure[:, None])[:, 0],
                 dtype=float,
             )
+        return schur, preconditioner
+
+    def _solve_pressure(
+        self, pressure_rhs: Array, schur: LinearOperator, preconditioner: LinearOperator,
+    ) -> tuple[Array, tuple[int, ...]]:
+        """Run CG independently for each column, keeping the original pressure gauge."""
         pressures = np.empty_like(pressure_rhs)
         iterations = []
-        for column in range(force.shape[1]):
+        for column in range(pressure_rhs.shape[1]):
             iteration_count = 0
 
             def count_iteration(_: Array) -> None:
@@ -265,7 +247,7 @@ class TensorStokes:
                 iteration_count += 1
 
             if np.max(np.abs(pressure_rhs[:, column])) == 0.0:
-                pressure = np.zeros(pressure_size)
+                pressure = np.zeros(pressure_rhs.shape[0])
                 info = 0
             else:
                 pressure, info = cg(
@@ -283,6 +265,38 @@ class TensorStokes:
             iterations.append(iteration_count)
 
         pressures -= _column_means(pressures)
+        return pressures, tuple(iterations)
+
+    def solve(self, rhs: Array, *, mass: float, viscosity: float) -> StokesResult:
+        if (
+            not np.isfinite([mass, viscosity]).all()
+            or min(mass, viscosity) < 0
+            or mass + viscosity <= 0
+        ):
+            raise ValueError("Require mass,viscosity >= 0 and nonzero total")
+        if (
+            rhs.ndim not in (1, 2)
+            or rhs.shape[0] != self.ops.grid.size
+            or not np.isfinite(rhs).all()
+        ):
+            raise ValueError("Invalid Stokes RHS")
+
+        start = perf_counter()
+        two_dimensional = rhs.ndim == 2
+        force = (
+            np.asarray(rhs, dtype=float)
+            if two_dimensional
+            else np.asarray(rhs, dtype=float)[:, None]
+        )
+        u_shift = mass + viscosity * self._u_basis.eigenvalues
+        v_shift = mass + viscosity * self._v_basis.eigenvalues
+        inverse_force = self._velocity_inverse(force, u_shift, v_shift)
+        pressure_rhs = -self._divergence(inverse_force)
+        del inverse_force
+        pressure_rhs -= pressure_rhs.mean(axis=0)
+
+        schur, preconditioner = self._pressure_operators(mass, viscosity, u_shift, v_shift)
+        pressures, iterations = self._solve_pressure(pressure_rhs, schur, preconditioner)
 
         pressure_lift = self._divergence_transpose(pressures)
         velocity_rhs = force + pressure_lift
@@ -304,7 +318,7 @@ class TensorStokes:
         self.solves += 1
         self.right_hand_sides += force.shape[1]
         self.total_iterations += sum(iterations)
-        self.last_iterations = tuple(iterations)
+        self.last_iterations = iterations
         grid = self.ops.grid
         return norms.checked_result(
             velocity, pressures.reshape(grid.ny, grid.nx, -1), batched=two_dimensional,

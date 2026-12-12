@@ -25,6 +25,7 @@ lifting/SAV 功，再检查完整阶段方程。无多项式求根或 Newton 迭
 | --- | --- | --- |
 | [MAC](docs/numerics.md) | 矩形无滑移、二阶交错差分 | 稀疏直接；无矩阵 DST/DCT＋压力 Schur-CG（可选壁面预条件、多线程 FFT） |
 | [Legendre](docs/spectral.md) | 张量积 Dirichlet 组合基、固定 lifting | 稀疏直接；广义特征分解＋压力 Schur-CG |
+| [Legendre 逐点无散](docs/solenoidal.md) | 四壁无滑移或光滑多项式顶盖 | 旋度基正定系统，恢复完整阶段压力 |
 | [Fourier–Leray](docs/fourier.md) | 双周期、严格 2/3 去混叠 | FFT 波数空间显式求解 |
 | [Channel MAC](docs/channel.md) | 流向周期、上下无滑移 | 稀疏直接；流向 FFT＋法向带状 LU |
 | [Taylor–Hood FEM](docs/fem.md) | 仿射三角网格、一致质量 P2/P1 | 直接 LU；旧因子缺陷校正/GMRES；可选 PETSc FGMRES＋块 AMG |
@@ -75,7 +76,7 @@ PY
 ### 可选 CUDA 后端
 
 `solver_gpu.mac.CudaMAC` 支持单卡 CUDA FP64、齐次无滑移矩形 MAC、定常面外力和共享
-`SDIRK3MRSAV`（固定/给定步长或联合 I 自适应）。需要可用的 NVIDIA 驱动；在 Linux
+`SDIRK3MRSAV`（固定/给定步长或联合 I、PI 自适应）。需要可用的 NVIDIA 驱动；在 Linux
 x86-64 / WSL2 的独立环境执行 `uv sync --locked --extra gpu`。普通 CPU 环境不需要 CUDA。
 
 ```python
@@ -93,7 +94,9 @@ stage_pressure = model.download_stage_pressure(result.final_stages[-1])
 
 `grid` 和 `initial` 可沿用上面的 MAC 网格和主机 `State`。联合 I 自适应用同一个
 `integrate_adaptive`、`IController` 与 `ScalarErrorControl`；仅在显式调用导出方法时下载全场。
-阶段压力是阶段增量乘子。首批不接入生产快照、检查点或续算，CUDA 不可用时不回退 CPU。
+阶段压力是阶段增量乘子。CUDA 不可用时不回退 CPU。
+[MAC 续算验证](tools/README.md#mac-续算验证)提供无外力方腔的 CPU 和单卡联合 PI 算例，
+可在接受节点写入 HDF5、跨进程恢复并离线核对拒步记录和全场。生产快照仍由应用层管理。
 真实 CUDA 回归：`uv run --locked --extra gpu python -m pytest -q tests/gpu`。
 
 同一 CUDA 环境下，`solver_gpu.spectral.CudaSpectral(space, nu, lifting=...)` 运行
@@ -101,11 +104,22 @@ stage_pressure = model.download_stage_pressure(result.final_stages[-1])
 `SDIRK3MRSAV` 和导出接口；主机速度系数是 `[x mode, y mode]`，不是 MAC 面数组。
 见[谱 GPU 用法](docs/spectral.md#cuda-legendre)和[实卡计时](docs/validation.md#cuda-legendre)。
 
+逐点无散版本使用 `solver.spectral.solenoidal_model.SolenoidalModel` 和
+`solver_gpu.spectral.CudaSolenoidalSpectral`。两者默认使用稀疏直接法，频繁换步长时可选
+`linear_solver='woodbury'`。CUDA 复用独立的 `gpu-fem` 环境，包含 cuDSS 和 cuSOLVER。
+初值投影、压力规范和顶盖条件见[方法与示例](docs/solenoidal.md)，实测见[对照结果](docs/validation.md#solenoidal-legendre)。
+
 `solver_gpu.fourier` 提供双周期 **Fourier–Leray** CUDA 后端：
 `CudaFourier`（Navier–Stokes）、`CudaFourierMHD`（电阻 MHD）和
 `CudaForcedFourierMHD`（受迫 MHD）。初值和导出沿用 CPU Fourier 的实数周期网格布局，
 时间推进仍用共享 `SDIRK3MRSAV`。见 [Fourier CUDA 用法](docs/fourier.md#cuda-fourier)、
 [实卡计时](docs/validation.md#cuda-fourier)。
+
+[`solver_gpu.fem.CudaFEM`](docs/fem.md#cuda-fem) 提供三角形 Taylor–Hood P2/P1
+单卡 FP64 求解，支持齐次无滑移封闭域、定常或时变体力和三阶 SAV 固定/变步及联合 PI。
+在 Linux x86-64 上用 `UV_PROJECT_ENVIRONMENT=.venv-fem-gpu uv sync --locked --extra gpu-fem`
+安装独立环境。此选项自带 CuPy，因 cuBLAS 版本不同，与 `gpu` 二选一。
+见 [H100 同网格对照](docs/validation.md#cuda-fem)。
 
 保存与完整性 interface 见 [run_support](run_support/README.md)。已有完整 MAC 保存记录可
 用公共只读命令分析，不生成新计算：
@@ -121,11 +135,11 @@ uv run --locked python -m postprocess.snapshots --run /path/to/run --fields spee
 
 ```text
 solver/                 格式、Model、五类离散、完整线性求解及自适应
-solver_gpu/             可选 CUDA 驻留 MAC、Legendre、Fourier；不拥有时间格式与持久化
+solver_gpu/             可选 CUDA 驻留 MAC、Legendre、Fourier 和有限元
 run_support/            公共记录、身份、校验和显式/历史来源策略
 postprocess/            保存 MAC 场、图/排版、诊断及快照报告/CLI
 tests/core/             算子、阶段、推进、约束、记录与公共后处理回归
-tests/gpu/              在真实 CUDA 上验证 MAC、Legendre 与 Fourier
+tests/gpu/              在真实 CUDA 上验证 MAC、Legendre、Fourier 和有限元
 tests/references/       测试私有的已知 ODE/PDE/独立离散参照
 tests/checks/           CI、核心必需机制门槛与只读工作区CLI回归
 tests/core_distribution.py  无研究包的完整核心回归入口

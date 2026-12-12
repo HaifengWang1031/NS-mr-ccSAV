@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import cupy as cp
 import numpy as np
 
-from solver.core import Stage, Trial
+from solver.core import Trial
 from solver.schemes.sdirk3 import C, DHAT
 from solver.schemes.sdirk3_mrsav import (
     _STAGE_TOLERANCE,
@@ -16,10 +16,11 @@ from solver.schemes.sdirk3_mrsav import (
     _Term,
 )
 
-from .._stage_arrays import StageSummary, combine, correct, dot, stage_record
+from .._stage_arrays import combine, correct, dot
+from .._stage_summary import StageSummary, checked_stage_records
 
 if TYPE_CHECKING:
-    from .model import CudaSpectral, _DeviceState
+    from .model import _DeviceState, _LegendreFields
 
 
 class _Convection(NamedTuple):
@@ -33,7 +34,7 @@ class _PendingStage(NamedTuple):
 
 
 class StageOps:
-    def __init__(self, model: CudaSpectral, state: _DeviceState) -> None:
+    def __init__(self, model: _LegendreFields, state: _DeviceState) -> None:
         self._model = model
         self.context = model._device
         self.scalar = state.scalar
@@ -92,7 +93,8 @@ class StageOps:
             linear += strong
             continuity += div
         divergence = model._quadrature.divergence_inf(velocity)
-        cont = cp.max(cp.abs(continuity[1:])) if model.modes > 1 else cp.zeros(())
+        constraints = continuity[model._first_constraint:]
+        cont = cp.max(cp.abs(constraints)) if constraints.size else cp.zeros(())
         gradient = ops.inverse_mass(ops.gradient(pressure))
         adv = loads.convection.coefficients
         defect = combine((1., velocity), (shift, linear), (dt, gradient), (-1., loads.rhs), (response, adv))
@@ -103,8 +105,7 @@ class StageOps:
                     & (residual <= _STAGE_TOLERANCE) & (scalar_residual <= _STAGE_TOLERANCE)
                     & (cont <= _STAGE_TOLERANCE*(1+max_velocity)))
         lin_res, lin_cont = cp.max(loads.checks[:, :2], axis=0)
-        lin_valid = cp.all(loads.checks[:, 2])
-        lin_ok = lin_valid & (lin_res <= 100*ops.tolerance) & (lin_cont <= 100*ops.tolerance)
+        lin_ok = cp.all(loads.checks[:, 2])
         summary = StageSummary(
             predictor=predictor, first=correction.first, r=correction.r, factor=correction.factor,
             residual=residual, divergence=divergence, continuity=cont, scalar_residual=scalar_residual,
@@ -117,16 +118,8 @@ class StageOps:
         from .model import _DeviceState
 
         rows = cp.stack([stage.metrics for stage in stages]).get()
-        records: list[Stage] = []
-        for stage, row in zip(stages, rows, strict=True):
-            s = StageSummary(*map(float, row))
-            if not s.solve_ok:
-                raise RuntimeError(f'CUDA spectral Stokes residual={s.solve_residual:.3e}, '
-                                   f'continuity={s.solve_constraint:.3e}')
-            if not s.stage_ok:
-                raise RuntimeError(f'CUDA spectral SAV stage residuals {s.residual:.3e}, {s.scalar_residual:.3e}, '
-                                   f'continuity {s.continuity:.3e}')
-            records.append(stage_record(s, stage.pressure))
+        records = checked_stage_records(rows, (stage.pressure for stage in stages),
+                                        backend='CUDA spectral')
         final = records[-1]
         state = _DeviceState(t, final.r, velocity, r, self._model._owner, final.divergence_inf)
         return Trial(state, records, embedded)

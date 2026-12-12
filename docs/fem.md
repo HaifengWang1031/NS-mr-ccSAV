@@ -41,6 +41,65 @@ counted global-LU fallback remain mandatory. GAMG remains experimental; Hypre
 performance is unqualified and distributed FEM is not implemented. See [shared solver settings and
 measured scope](fem-multigrid.md).
 
+## CUDA FEM
+
+`solver_gpu.fem.CudaFEM` supports one CUDA device, FP64, affine `Space` or
+`MeshSpace` triangles with homogeneous no-slip conditions on **every** boundary,
+and `SDIRK3MRSAV` with fixed, prescribed or adaptive steps. It uses the shared
+time integrator and two frozen scalar corrections per stage. The CPU model
+retains support for moving lids, inlets, outlets, Brinkman drag and other schemes.
+
+On Linux x86-64, keep a separate environment. The cuDSS toolkit and the original
+`gpu` extra pin different cuBLAS revisions. The `gpu-fem` extra includes CuPy and
+the CUDA 12 libraries for all four GPU test groups.
+
+```sh
+UV_PROJECT_ENVIRONMENT=.venv-fem-gpu uv sync --locked --extra gpu-fem
+.venv-fem-gpu/bin/python -m pytest -q -ra tests/gpu
+```
+
+Run the following Python example inside a GPU allocation. Use fresh run IDs
+for [benchmarks](../tools/README.md#cuda-fem).
+
+```python
+from contextlib import closing
+from solver.fem import FEMModel, Space
+from solver.integrate import integrate
+from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
+from solver_gpu.fem import CudaFEM
+
+space = Space(48, 48)
+host = FEMModel(space, nu=.01)
+force = host.project(lambda x, y: (16*x*(1-x)*y*(1-y), 0.))
+initial = host.state(0., host.zero_velocity(), r=.2)
+with closing(CudaFEM(space, nu=.01, force=force)) as model:
+    result = integrate(model, SDIRK3MRSAV(), model.upload_state(initial), [.01]*5)
+    assert result.status == "complete", result.error
+    final = model.download_state(result.final)
+    pressure = model.download_stage_pressure(result.final_stages[-1])
+    print(model.performance_metrics(), host.diagnostics(final))
+```
+
+The force uses free velocity coefficients in the consistent mass Riesz convention.
+Pass a constant NumPy vector or a callable returning a host vector or a contiguous
+FP64 CuPy vector on this device. The constant load is assembled once. A host
+callback transfers its vector on every stage evaluation. An uploaded state belongs
+to its own model. Download it before passing the full P2 fields to CPU routines.
+Stage pressure denotes the incremental multiplier. Its integral is zero.
+
+The GPU uses the full symmetric saddle system including a pressure-integral
+multiplier. Diagonal scaling balances the three blocks for the factorization.
+The original unscaled equations govern acceptance. Both load columns must pass
+the weak momentum, consistent-mass coefficient, continuity and gauge checks.
+Pointwise divergence at quadrature nodes is reported independently of the full
+weak constraint. Equal shifts reuse the most recent numerical factor. Changed
+shifts reuse the CSR structure and symbolic analysis of the
+[NVIDIA sparse direct solver](https://docs.nvidia.com/cuda/nvmath-python/1.1.0/host-apis/sparse/generated/nvmath.sparse.advanced.DirectSolver.html).
+Keep each model on a single stream and close it to release cuDSS resources.
+No CPU solve is substituted on GPU failure.
+
+See the [H100 validation and limits](validation.md#cuda-fem).
+
 ## Optional local workflow
 
 The commands in this subsection require the locally retained `experiments/fem_ns/`

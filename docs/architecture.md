@@ -6,6 +6,25 @@
 已验证结果、跳过项和未覆盖场景见[验证记录](validation.md)。历史说明中的首期限制
 应结合后续扩展阅读，不能用旧范围推断当前能力。
 
+## 跟读一次三阶 SAV 试步
+
+1. 从 [integrate_adaptive](../solver/adaptivity/controller.py) 的主循环进入。试步失败时
+   只改下一次提议，接受时才提交场、标量与 PI 历史。固定步可直接从下一项读起。
+2. [SDIRK3MRSAV._step](../solver/schemes/sdirk3_mrsav.py) 依次形成四个阶段。
+   CPU 进入 [solve_sav_stage](../solver/schemes/_sav_stage.py)，CUDA 进入
+   [\_solve_device](../solver/schemes/sdirk3_mrsav.py)，两条路径共用时间系数和标量校正规则。
+3. 以逐点无散 Legendre 为例，CPU 的 [SolenoidalStokes](../solver/spectral/solenoidal.py)
+   和 CUDA 的 [CurlStokes](../solver_gpu/spectral/_solenoidal.py) 选择直接法或低秩法。
+   [数学说明](solenoidal.md#woodbury) 对应一维特征基、边界系统和一次线性残差校正。
+   检查原方程后，设备端仅回传[阶段摘要](../solver_gpu/_stage_summary.py)。
+4. 跟踪拒步用 `on_attempt`，保存可续算节点用 `on_advance`。
+   [MAC 示例](../tools/mac_restart.py) 在接受回调中写块，
+   [离线报告](../tools/mac_restart_report.py) 独立核对时间序列和检查点。
+
+求解器不导入运行记录、研究入口或报告。CUDA 后端可复用 CPU 数值代码，反向依赖由
+[导入检查](../tests/checks/test_solver_dependencies.py) 拦截。该检查覆盖普通 Python
+导入语句，动态加载和设备执行仍由集成测试验证。
+
 ## 核心检出与完整本地工作区
 
 当前 Git 文件树保留 solver/solver_gpu/run_support/postprocess、核心及可选 CUDA 回归、
@@ -13,8 +32,9 @@
 原路径、仅退出 Git 跟踪；本文件下文的专属研究归属仍有效，但均为可选本地 module，
 不保证干净检出存在。研究路径/报告以“本地材料”标注，不作为公共 interface 的依赖。
 
-默认 pytest 继续收集 tests 下全部实际文件，本地任务测试存在时仍执行；默认 mypy
-显式选择公共库、公共tools文件、测试参照/隔离入口与必需机制校验，不递归本地计算工具。
+默认 pytest 继续收集 tests 下全部实际文件，本地任务测试存在时仍执行。默认 mypy
+显式选择公共库、公共工具、测试参照、隔离入口与必需机制校验。公共工具包括 MAC 续算与
+核验、CUDA FEM 基准、Legendre 基准与离线报告，本地研究脚本仍由显式检查覆盖。
 完整本地 mypy 显式包含 experiments/tools。无研究的实际索引副本与完整本地回归分别验收，
 不能用核心通过代替任务通过。见[备份与保留范围](core-localization-plan.md)。
 
@@ -31,7 +51,9 @@
 | MAC 移位 Stokes 后端与线程配置 | [MACOperators](../solver/mac/operators.py)、[TensorStokes](../solver/mac/tensor_stokes.py)、[数值说明](numerics.md#空间算子与-stokes-求解) | 稀疏直接仍是模型默认；预条件与线程不改变真实 Schur 算子或完整约束 |
 | CUDA 驻留 MAC | [CudaMAC](../solver_gpu/mac/model.py)、[ADR 0003](adr/0003-gpu-resident-mac.md) | 可选 CUDA 依赖、显式全场传输、仅三阶 SAV 设备接口；不改变 CPU 默认路径 |
 | CUDA 驻留 Legendre | [CudaSpectral](../solver_gpu/spectral/model.py)、[谱离散](spectral.md#cuda-legendre) | 复用 CPU 基、求积和时间格式；保留压力规范、完整弱方程及物理散度 |
+| Legendre 逐点无散 | [CPU 模型](../solver/spectral/solenoidal_model.py)、[CUDA 解算](../solver_gpu/spectral/_solenoidal.py)、[接口](solenoidal.md) | 独立旋度空间，完整散度系数，恢复压力后检查原动量方程 |
 | CUDA 驻留 Fourier | [CUDA Fourier 模型](../solver_gpu/fourier/model.py)、[周期 Fourier](fourier.md#cuda-fourier) | 复用周期网格与时间格式；频带、NS 压力规范及完整物理散度不变 |
+| CUDA 驻留 FEM | [CudaFEM](../solver_gpu/fem/model.py)、[使用与边界](fem.md#cuda-fem) | CPU 建立空间和稀疏图，GPU 处理求积、双右端 Stokes 及原方程检查 |
 | I/PI 配置与序列化 | [公共控制器](../solver/adaptivity/__init__.py)；`experiments/controllers.py` 为本地配置 adapter | 实验默认值与启用策略留在本地实验配置中 |
 | 运行身份、保存、复用、完成状态 | [run_support/records.py](../run_support/records.py)、[source.py](../run_support/source.py)、下文记录章节 | 显式来源范围；旧可选键、失败前缀、专属表示校验保留 |
 | 网格、布局、压力标签、读取重建 | 各实验 `records.py` / `representation.py` / `reconstruct.py` | 读取实际保存网格；区分阶段乘子与瞬时半离散压力 |
@@ -260,10 +282,12 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
 
 图 2 的 A2 自适应复现入口独立于上述历史工具链（本地
 `experiments/inverse_cascade_fig2`）。`config/problem` 持有强迫、初值、单位及
-普通 SDIRK3 + I 设置；`sampling` 只选最近接受节点（等距取早），窗口边界保留
-独立积分辅助点。`run` 在接受节点上提交该采样游标和 `AdaptiveContinuation`，
-不因采样截步。`records` 将采样和诊断写成不可变块，清单原子选择最新检查点
-和已提交块；续算核验配置、源码、环境及块完整性，不接收历史逆级联记录。
+三阶 mr-ccSAV（`gamma=1000`）与 I 控制；`sampling` 只选最近接受节点（等距取早），
+窗口边界保留独立积分辅助点。`scheme` 检查 mr-ccSAV 每个试步的阶段耦合偏差，
+超限作为阶段失败缩步重试；`run` 在 I 控制同时约束场误差及 SAV 局部缺陷，并在
+接受节点提交采样游标、标量和 `AdaptiveContinuation`，不因采样截步。
+`records` 按不可变块写诊断，清单原子选择检查点和已提交块。续算核验配置、源码、
+环境和块完整性；旧普通 SDIRK3 与历史逆级联记录不能续接到此格式。
 `analyze` 只读显式完整运行，按实际节点时刻裁切积分、计算通量和动/磁能谱
 及收支，图表与运行目录分开。`python -m experiments.inverse_cascade_fig2.run plan`
 只打印配置；计算需显式 `run --mu ...`，续算需显式 `resume --run-id ...`，
@@ -309,6 +333,8 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   大模态速度逆的单轴变换、三对角分解及单精度 Schur 融合归属
   [`_velocity_bands.py`](../solver/spectral/_velocity_bands.py)，数值接受仍归属 `TensorStokes`。
 - MAC 直接法、张量法、壁面法和 Channel 直接法共用 [ColumnNorms](../solver/mac/stokes.py)。
+  [TensorStokes](../solver/mac/tensor_stokes.py) 将移位对应的压力算子和预条件器交给逐列 CG。
+  主流程用返回的零均值压力重建速度，复核原始动量方程和所有单元的散度。
   整批验收保留原归一化与阈值，分列时分别按本列载荷归一化动量残差，返回本列全散度。
   Channel FFT 直接返回逐列检查结果。只提供批次检查的外部后端沿用批次诊断。
   Legendre 有固定边界提升时，首列计入提升场的物理散度，齐次校正列只计算自身的物理散度。
@@ -316,10 +342,13 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   不沿用封闭域规范。具体矩阵、缓存、残差及可选依赖见各模型文档。
 - `solver_gpu/mac/` 只依赖共享求解器，不被其反向导入。`CudaMAC` 拥有设备状态、
   定常面外力和显式导入/导出；`_stage_ops.py` 执行双右端、驻留标量、检查与试步摘要。
-  `SDIRK3MRSAV` 拥有唯一阶段循环，设备嵌入解沿用共享权重。三个 GPU 模型用
-  [StageSummary](../solver_gpu/_stage_arrays.py) 打包具名检查量，单次回传各阶段摘要后构造记录。
-  各模型自行判断线性响应和合成阶段是否满足其约束。阶段场、嵌入场和 SAV
-  校正留在设备；CPU 运行共享 I 控制器。`EvolutionModel` 只描述推进器用到的状态/场操作，
+  `SDIRK3MRSAV` 拥有唯一阶段循环，设备嵌入解沿用共享权重。各 GPU 模型用
+  [StageSummary](../solver_gpu/_stage_summary.py) 打包具名检查量。MAC、FEM、Legendre 和
+  Fourier 在各自设备端判断线性响应及合成阶段是否满足约束。每次试步只回传一次阶段摘要，
+  由 `checked_stage_records` 顺序检查两个标志并生成记录，错误标明阶段序号和方程。
+  MAC 的连续性残差等于物理散度，其余后端分开传递两者。Fourier 保留逐场物理散度。
+  阶段场、嵌入场和 SAV
+  校正留在设备；CPU 运行共享 I 或 PI 控制器。`EvolutionModel` 只描述推进器用到的状态/场操作，
   CPU `Model` 的空间运算接口不变。GPU 基准显式纳入 `solver_gpu/` 到来源；CPU 来源目录
   不新增它。历史记录不回写；新 `pyproject.toml` 和 `uv.lock` 仍正常进入各自的新来源。
   CUDA Stokes 保留最近一次精确移位并原位填充谱权重；壁面右端直接按反射奇偶收缩，
@@ -334,8 +363,23 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   最新接受步的阶段压力转为 NumPy，每隔指定接受步保存一份主机速度快照，环形缓冲
   按容量淘汰旧帧。使用时以 `retain_history=False` 限定标量历史，并不传 GPU `snapshots`；
   求解状态仍在设备，拒步不进入快照。观察器不落盘，不负责进程退出后的续算。
-- `solver_gpu/spectral/` 是可选 Legendre 模型。初始化从 `solver/spectral/`
-  复用基、Gauss 点和一维因子；不装配或上传全二维稀疏系统。`model.py` 拥有设备系数、
+- `solver/spectral/solenoidal.py` 拥有夹持基、完整散度和移位正定系统。
+  默认 `direct` 按需组装约化稀疏矩阵并复用 LU。`solenoidal_woodbury.py` 拥有
+  一维奇偶特征基和 CPU 边界小系统。`SolenoidalStokes.close()` 统一释放移位分解，
+  保留累计计数。空批和分解失败不增加已求解批数。两端的 `woodbury` 只保存最近一次精确移位，
+  使用原速度算子复核并做一次线性残差校正。详见 [ADR 0004](adr/0004-curl-woodbury.md)。
+  `solenoidal_pressure.py` 在 NumPy 和 CuPy 上用同一套矩差分恢复阶段乘子。
+  `solenoidal_lifting.py` 提供静态无散顶盖。两种 CPU 谱模型共用 `model.py`
+  的速度表示、求积、非线性及诊断。默认完整动量检查，显式关闭压力恢复时仅检查投影方程。
+- `solver_gpu/spectral/` 初始化从 `solver/spectral/` 复用基、Gauss 点和一维因子。
+  原混合模型不装配二维稀疏系统。逐点无散模型上传旋度矩阵和散度矩阵，
+  `_solenoidal.py` 的默认分支另上传约化算子并管理固定图 cuDSS 分解。
+  [低秩算法](../solver_gpu/spectral/_woodbury.py) 复用 CPU 一维基，负责奇偶布局、
+  移位权重、边界系统与变换回代。[CUDA 执行层](../solver_gpu/spectral/_woodbury_cuda.py)
+  负责 cuBLAS 句柄、批量乘法与三角求解、跨流事件和双右端图捕获。
+  CUDA Graph 保留私有工作区，图外原址更新移位因子，图输出按次独立保存。
+  两条 CUDA 路径都只缓存最近一次移位，使用后调用 `close()`。
+  `model.py` 拥有设备系数、
   外力、固定顶盖和显式传输；`_quadrature.py` 拥有对流、去混叠、lifting 功和诊断；
   `_stokes.py` 拥有移位因子、压力求解和原弱方程检查。GPU 共用 `_stage_arrays.py`
   的 FP64 数组、点积和 SAV 校正原语；时间系数及阶段循环仍只在 `SDIRK3MRSAV`。
@@ -432,6 +476,23 @@ experiments/controllers.py（本地材料：`../experiments/controllers.py`） �
 [ADR0001](adr/0001-open-flow-sav-boundary-work.md)；性能配置见
 [FEM 优化](fem-optimization.md)及[多重网格对照](fem-multigrid.md)。
 
+### CUDA 有限元
+
+[`CudaFEM`](../solver_gpu/fem/model.py) 在构造时复用 CPU 封闭域空间和装配，省去主机 LU。
+[`_assembly.py`](../solver_gpu/fem/_assembly.py) 保留全分量与自由度映射，按质量与刚度
+非零位置的并集构造 CSR 图，并对称缩放速度、压力和积分乘子。原 CPU 基函数表在初始化后可释放。
+[`_quadrature.py`](../solver_gpu/fem/_quadrature.py) 使用实际求积点、P2 参考基函数和每个
+三角形的逆雅可比，按自由度固定顺序汇总单元弱载荷。全部积分点都参与物理散度检查。
+
+[`_stokes.py`](../solver_gpu/fem/_stokes.py) 管理 cuDSS 资源，两个速度分量共享一个标量
+一致质量因子。一次阶段同时求解两个 Stokes 右端。移位变化时仅复用符号分析，重新数值分解，
+相同移位则复用数值因子。恢复原坐标后逐列验证弱残差、完整连续性和积分规范。
+[`_stage_ops.py`](../solver_gpu/fem/_stage_ops.py) 将弱载荷接到共享三阶循环，第一项速度
+乘质量矩阵，已装配的对流、力和扩散直接组合。两次批量质量逆覆盖两列响应残差、对流
+对偶范数与最终阶段残差。压力除以步长后重新消去常量舍入误差。
+时间控制器只接收摘要。显式下载恢复原 P2 分量和 P1 阶段压力，时变 CPU 外力会按阶段上传。
+未接入开放边界、非零壁面、其他时间格式或持久化。依赖仅随独立 `gpu-fem` 选项加载。
+
 ## 运行记录的共同流程与专属读取
 
 [run_support/records.py](../run_support/records.py) 拥有共同机制，不导入实验或计算入口。
@@ -455,6 +516,7 @@ experiments/records.py（本地材料：`../experiments/records.py`） 仅保留
 | 记录家族 | 当前读取入口 | 校验或重建扩展 |
 | --- | --- | --- |
 | 通用 MAC | [load_record](../run_support/records.py) | [postprocess/mac.py](../postprocess/mac.py) 的保存场解释；旧 experiments.plotting 仅导出该入口 |
+| MAC 自然节点续算 | [mac_checkpoint](../run_support/mac_checkpoint.py) | 独立的 `mac-natural-node-v1` 面场、SAV 标量和 PI 续算状态。[报告工具](../tools/mac_restart_report.py) 只读显式运行编号 |
 | 排版/外部工具 | [postprocess/plotting.py](../postprocess/plotting.py) 的 `latex_binary`、`usetex_available`、`latex_style` | 唯一工具定位入口：先查 `PATH`，再查 `/Library/TeX/texbin`、`/usr/local/texlive/*/bin/*` 等标准位置（MacTeX 常不在非登录 shell 的 `PATH`）。`latex_style` 有工具链时启用 `text.usetex`、否则回退 mathtext；需要 PDF 表的分析（no_slip 参考收敛等）经此判断是否编译，缺工具记 `pdf_status` 而不是数值失败 |
 | 周期 Fourier | `experiments/periodic_ns/records.py:load_periodic`（本地） | Fourier 表示、布局与压力标签 |
 | 周期 Fourier MHD | `experiments/periodic_mhd/records.py:load_mhd`（本地） | 独立记录家族，补充 `final/magnetic`、`snapshots/magnetic`，省略阶段压力，检查两次校正计数。Zhou 算例另外保存和校验 `snapshots/flux` 与 `snapshots/current`，由本地 `analyze_zhou` 读取两条显式运行记录 |
@@ -473,6 +535,24 @@ experiments/records.py（本地材料：`../experiments/records.py`） 仅保留
 保存网格重建基函数、插值和表示检查，不构造动力模型、重生成网格或启动积分。PETSc、
 Gmsh 等计算依赖保持按需导入；已有保存网格的读取不要求这些依赖。
 
+### MAC 自然节点检查点
+
+[续算工具](../tools/mac_restart.py)持有零外力方腔的算例、联合 PI 参数和累计接受步目标。
+共享 `integrate_adaptive` 处理所有试步和拒步，只在 `on_advance` 发布接受节点，
+不为分段改变绝对终点。跨进程输入包括全量交错面速度、时间、SAV 标量、下一步长、
+前次接受的联合/速度/标量误差和累计尝试、接受次数。求解缓存与阶段压力无需续接。
+CUDA 通过 `_ResidentMAC` 协议的 `download_state` 和 `upload_state` 显式传输，
+CPU 读者不导入 CuPy。`_BlockRecorder` 缓冲试步及已接受节点，仅在完整块发布后更新起点和父摘要。
+
+一个运行编号只允许一个写进程，使用 POSIX 文件锁。在同一文件系统临时目录中写
+HDF5、读回核验并附加逐次尝试和逐节点记录，以目录改名发布完整块。
+检查点文件的无覆盖发布要求硬链接支持。续算和离线核验共享 `committed_blocks`，
+验证每个已发布块的文件摘要、前块摘要和步数时间衔接。临时目录不参与读取。
+恢复要求配置及来源一致，来源覆盖计算入口、检查点实现、求解器、环境锁文件和版本，
+CUDA 另含 `solver_gpu`、设备和 MPS 参数。分块间隔与累计目标不参与身份。
+报告复核各次试步所用步长和 PI 历史，支持与连续推进对照。历史 `results.h5` 与
+`HostHistory` 保持原语义。[复现实例](../tools/README.md#mac-续算验证)列出提交与读取命令。
+
 ### 来源范围与分阶段迁移
 
 [run_support/source.py](../run_support/source.py) 拥有来源发现和哈希，具体用法见
@@ -486,6 +566,13 @@ Gmsh 等计算依赖保持按需导入；已有保存网格的读取不要求这
 绝对位置不进入代码哈希；平台、Python、依赖和线程设置仍独立参与完整来源。
 显式来源补录必需的 scikit-fem/pymetis 版本；可选后端版本仍由实际计算入口补齐。
 这是新身份策略，不是旧来源的重命名；不得以新策略重算并覆盖旧 manifest。
+
+MAC 续算、CUDA FEM 和 Legendre 共用 `benchmark_provenance`。计算入口只声明自身路径和
+是否使用 CUDA。该函数以实际导入的求解器为根，允许相邻作业目录单独提供 `tools` 或
+`run_support` 包，按可迁移的相对路径记录。CUDA 另含设备、MPS、驱动、运行时和库版本。
+作业编号不参与跨作业续算身份。只读报告保存输入路径与摘要、分析来源、参数和状态。
+Legendre 报告用 `source_fingerprint` 从新记录的清单复算摘要，对有异常拒步的 PI 运行检查
+逐次求解及分解计数。缺少这些字段的历史记录保留原来源，只检查可由历史字段确定的范围。
 
 首个迁移入口为 `periodic_mhd/run.py`，显式包含自身、专属 reader、初值定义和包初始化；
 只读分析和其他任务不再改变其计算身份。任务调用方拥有清单完整性，当前不自动推断导入闭包，
@@ -643,10 +730,14 @@ Git读取禁用可选索引刷新与fsmonitor hook，不接受环境覆盖实际
 | 受迫 MHD 高／负阶耗散、常数摩擦与通量 | `tests/core/test_forced_mhd.py`；本地 `tests/tasks/test_inverse_cascade_workflow.py` 保留逆级联记录验证，`tests/tasks/test_r1_adaptive.py` 验证 R1 自适应续算 |
 | 共同控制器配置 | `tests/tasks/test_controller_config.py` 及受影响家族的 workflow 测试 |
 | FEM 装配或动量表示 | `tests/core/test_fem_weak_load.py`；core 下 `test_backflow_outlet.py`、`test_wedge_cavity.py`、`test_hele_shaw_inlet.py` 保留独立功参照 |
+| CUDA 有限元 | `tests/checks/test_cuda_fem_assembly.py` 验证主机图和映射，`tests/gpu/test_fem.py` 在实卡对照独立求积、解析压力和拒步轨迹 |
+| 逐点无散 Legendre | `tests/core/test_solenoidal_*.py` 验证原方程、顶盖、压力和拒步，`tests/gpu/test_solenoidal.py` 在实卡对照，`tests/checks/test_solenoidal_benchmark.py` 检查计时记录 |
 | 核心记录与来源范围 | `tests/core/test_run_support.py`、`tests/core/test_record_compatibility.py`；旧导入/冻结 worker/显式 MHD 来源见 `tests/tasks/test_record_compatibility.py` |
+| CUDA 阶段摘要与异常 | `tests/checks/test_cuda_stage_summary.py` 用主机标量核对两类失败及连续性解释，`tests/gpu/` 在实卡验证打包、压力和完整推进 |
 | CI、必需核心节点与只读操作预检 | tests/checks、core/test_core_requirements、core/test_core_distribution；发布仍实际运行core_distribution |
 | 保存、复用、只读加载 | tasks 下各家族 workflow；`tests/tasks/test_fem_workflow.py` 含独立进程读取与 rerun/损坏检查 |
 | 公共只读报告/CLI 与 TeX 样式 | `tests/core/test_postprocess.py`、`tests/core/test_plotting.py`；旧导入/冻结捕获另见 `tests/tasks/test_postprocess_compatibility.py`、`tests/tasks/test_record_compatibility.py` |
+| MAC 检查点与进程间续算 | `tests/core/test_mac_checkpoint.py`、`tests/checks/test_mac_restart_*.py`，含独立启动和冻结源码布局 |
 | 自适应接受、终点、失败观测与自然节点续算 | core 下 `test_adaptivity.py`、`test_min_step_policy.py`、`test_accepted_observers.py`、`test_adaptive_continuation.py`、`test_tensor_stokes_adaptive.py` |
 | 线性后端或可选依赖 | 对应算子/求解器测试和完整阶段测试；单独报告跳过项的覆盖限制 |
 

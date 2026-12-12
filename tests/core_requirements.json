@@ -3,6 +3,14 @@
     "tests/core/test_adaptive_continuation.py::test_bounded_history_and_joint_pi_continuation_keep_the_natural_trajectory",
     "tests/core/test_adaptive_continuation.py::test_failed_accepted_observer_returns_matching_joint_pi_continuation"
   ],
+  "pointwise divergence-free Legendre velocity": [
+    "tests/core/test_solenoidal_stokes.py::test_woodbury_reuses_only_the_last_exact_shift_for_a_batch",
+    "tests/core/test_solenoidal_evolution.py::test_scalar_rejection_replays_all_accepted_states_with_nonzero_r",
+    "tests/core/test_solenoidal_stokes.py::test_curl_spans_the_full_kernel_including_modes_beyond_pressure",
+    "tests/core/test_solenoidal_accuracy.py::test_pressure_gradient_outside_the_weak_pressure_space_leaves_velocity_zero",
+    "tests/core/test_solenoidal_evolution.py::test_nonlinear_manufactured_velocity_is_third_order_in_time",
+    "tests/core/test_solenoidal_lifting.py::test_manufactured_stokes_and_nonlinear_work_of_the_total_field"
+  ],
   "pressure-free MHD scheme compatibility": [
     "tests/core/test_fourier_mhd.py::test_all_registered_schemes_preserve_the_pressure_free_mhd_rest_state"
   ]

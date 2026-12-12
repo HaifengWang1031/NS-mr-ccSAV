@@ -1,5 +1,9 @@
 # Spectral discretisation (single-element Dirichlet-combined Legendre)
 
+For the separate [pointwise divergence-free model](solenoidal.md), use the joint
+velocity projection and the full pressure layout documented there. The mixed
+formulation below retains its original reduced pressure tests and defaults.
+
 2026-10-05 performance extension: model-owned quadrature caching, exact closed-form
 1D assembly, separable mass solves, shared sampling/operators and batched direct solves.
 `SpectralModel(..., stokes_backend="tensor")` additionally selects reusable generalized

@@ -4,6 +4,19 @@
 `source.py` 负责明确源码范围、生成来源信息；两者都不导入实验计算入口。
 模型与阶段推进仍属于 `solver/`，实际网格和表示的专属校验仍由对应 reader 负责。
 
+## MAC 自然节点续算
+
+[`mac_checkpoint.py`](mac_checkpoint.py) 使用独立的 `mac-natural-node-v1` 格式。
+在接受回调或暂停后调用 `save_checkpoint(path, model, result, config)`，保留完整的
+FP64 交错面速度、时刻、SAV 标量及 `AdaptiveContinuation`。同一路径禁止覆盖。
+调用方须提供可用 JSON 表示的有效配置，包含影响重启的物理参数、外力、控制器、
+终点和计算来源。该格式限定自然节点，不保存强制输出时刻的调度游标。
+
+`read_checkpoint(path, config)` 返回主机 `State` 和控制器历史。
+`load_checkpoint(path, model, config)` 另核对网格和黏度，按模型需要显式上传。
+把返回的历史传给 `integrate_adaptive(..., continuation=history)`，沿用原绝对终点。
+[续算工具](../tools/README.md#mac-续算验证)演示同后端跨进程运行与只读核验。
+
 ## 新调用方：核心＋显式任务来源
 
 ```python
@@ -29,9 +42,24 @@ source = provenance(task_paths=[
 来源相同，更不代表科学验证通过。`run_identity` 使用有效配置和**完整来源**。
 
 调用方负责列全实际任务依赖，包括相关包初始化；不自动分析导入闭包，也不自动发现
-其他本地研究目录。当前仅支持同一源码根目录中的任务，不是跨仓库发布/打包系统。
+其他本地研究目录。`provenance` 面向同一个源码根目录。
 `periodic_mhd/run.py` 是首个采用新方式的真实入口：计算、初值和 reader 在清单中，
 只读分析与无关研究不影响其计算身份。
+
+## 公共基准与续算的来源
+
+MAC、CUDA FEM 和 Legendre 的计算入口统一调用
+`benchmark_provenance(Path(__file__), cuda=...)`。清单含完整核心、环境文件、
+`tools/__init__.py` 和当前计算脚本。只读报告脚本独立记录，不改变计算身份。
+仅 CUDA 计算加上 `solver_gpu/`、当前设备及可用 SM 数、MPS 比例、驱动、运行时、
+CuPy 与库版本。未安装的可选发行包记为空值。作业编号单独保存在每个作业产生的记录中。
+
+在独立检出中，该清单与显式列出上述文件的 `provenance` 共用排序和编码。
+在相邻的 `src/` 和作业目录布局中，环境文件和求解器来自 `src/`，
+`tools` 与 `run_support` 分别取 Python 实际导入的包。只覆盖入口时也应提供包的
+`__init__.py`。修改计算代码后应另取运行编号，旧检查点须用原来源继续推进。
+离线核对可用 `source_fingerprint(source['source_files'])` 复算第 2 版代码摘要，
+不读取当前工作区中的计算文件。
 
 ## 过渡期兼容
 

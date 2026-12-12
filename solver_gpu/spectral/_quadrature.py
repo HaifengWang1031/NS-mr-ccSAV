@@ -9,6 +9,7 @@ from scipy.linalg import cho_solve_banded
 
 from solver.spectral.basis import legendre_values
 from solver.spectral.mass import TensorMass
+from solver.spectral.solenoidal_lifting import SolenoidalLid
 
 from ._folded import Axis, Values
 
@@ -20,7 +21,7 @@ _FOLD_MIN_SIZE = 384
 
 
 _SAMPLES = 'float64 u, float64 v, float64 ux, float64 uy, float64 vx, float64 vy'
-_LID = 'float64 gu, float64 gx, float64 gy'
+_LID = 'float64 gu, float64 gx, float64 gy, float64 gv, float64 hx, float64 hy'
 _STRONG_PRODUCTS = cp.ElementwiseKernel(
     _SAMPLES, 'float64 nx, float64 ny',
     '''const double half_div = .5 * (ux + vy);
@@ -31,15 +32,17 @@ _STRONG_PRODUCTS = cp.ElementwiseKernel(
 _WEAK_PRODUCTS = cp.ElementwiseKernel(
     f'{_SAMPLES}, {_LID}',
     'float64 ax, float64 ay, float64 uu, float64 uv, float64 vv',
-    '''const double a = u + gu;
-       ax = a * (ux + gx) + v * (uy + gy);
-       ay = a * vx + v * vy;
-       uu = a * a; uv = a * v; vv = v * v;''',
+    '''const double a = u + gu, b = v + gv;
+       ax = a * (ux + gx) + b * (uy + gy);
+       ay = a * (vx + hx) + b * (vy + hy);
+       uu = a * a; uv = a * b; vv = b * b;''',
     'legendre_weak_products',
 )
 _LID_WORK = cp.ReductionKernel(
-    f'float64 u, float64 v, float64 ax, {_LID}, float64 w', 'float64 out',
-    'w * (ax * gu - ((u + gu) * gx + v * gy) * (u + gu))', 'a + b', 'out = .5 * a', '0',
+    f'float64 u, float64 v, float64 ax, float64 ay, {_LID}, float64 w', 'float64 out',
+    '''w * (ax*gu + ay*gv - ((u+gu)*gx + (v+gv)*gy)*(u+gu)
+                         - ((u+gu)*hx + (v+gv)*hy)*(v+gv))''',
+    'a + b', 'out = .5 * a', '0',
     'legendre_lid_work',
 )
 _MODAL_DIVERGENCE = cp.ElementwiseKernel(
@@ -67,13 +70,13 @@ _DIVERGENCE = cp.ReductionKernel(
     'legendre_divergence_inf',
 )
 _KINETIC = cp.ReductionKernel(
-    'float64 u, float64 v, float64 gu, float64 w', 'float64 out',
-    'w * ((u + gu) * (u + gu) + v * v)', 'a + b', 'out = .5 * a', '0',
+    'float64 u, float64 v, float64 gu, float64 gv, float64 w', 'float64 out',
+    'w * ((u + gu) * (u + gu) + (v + gv) * (v + gv))', 'a + b', 'out = .5 * a', '0',
     'legendre_kinetic',
 )
 _H1 = cp.ReductionKernel(
-    'float64 ux, float64 uy, float64 vx, float64 vy, float64 gx, float64 gy, float64 w',
-    'float64 out', 'w * ((ux + gx) * (ux + gx) + (uy + gy) * (uy + gy) + vx * vx + vy * vy)',
+    'float64 ux, float64 uy, float64 vx, float64 vy, float64 gx, float64 gy, float64 hx, float64 hy, float64 w',
+    'float64 out', 'w * ((ux+gx)*(ux+gx) + (uy+gy)*(uy+gy) + (vx+hx)*(vx+hx) + (vy+hy)*(vy+hy))',
     'a + b', 'out = a', '0', 'legendre_h1_seminorm_squared',
 )
 _MODIFIED_ENERGY = cp.ElementwiseKernel(
@@ -90,7 +93,7 @@ class Quadrature:
     Dense samples use [x, y]; folded sampling contracts y first and uses [y, x].
     """
 
-    def __init__(self, space: Space, extra: int, lifting: LidLifting | None) -> None:
+    def __init__(self, space: Space, extra: int, lifting: LidLifting | SolenoidalLid | None) -> None:
         self._size = space.size
         x, wx, y, wy = space.nodes(extra=extra)
         vx, vy = space.velocity_values(x, y)
@@ -105,13 +108,22 @@ class Quadrature:
                 self._modal_fold = Values(lx), Values(ly)
             else:
                 self._modal = cp.asarray(lx), cp.asarray(ly)
-        self._lid: tuple[cp.ndarray, cp.ndarray, cp.ndarray] | None = None
+        self._lid: tuple[cp.ndarray | float, ...] | None = None
+        self._lid_divergence: cp.ndarray | float = 0.
         self._weight: cp.ndarray | None = None
         if lifting is not None:
             self._weight = cp.asarray(np.outer(wx, wy))
             gu, gx, gy, _ = lifting.samples(x, y)
-            self._lid = (cp.asarray(gu.T, order='C'), cp.asarray(gx.T, order='C'),
-                         cp.asarray(gy.T, order='C'))
+            horizontal = tuple(cp.asarray(a.T, order='C') for a in (gu, gx, gy))
+            if isinstance(lifting, SolenoidalLid):
+                _, gv = lifting.velocity(x, y)
+                _, _, hx, _ = lifting.derivatives(x, y)
+                # The curl lift has hy = -gx, hence no divergence contribution.
+                self._lid = (*horizontal, cp.asarray(gv.T, order='C'),
+                             cp.asarray(hx.T, order='C'), -horizontal[1])
+            else:
+                self._lid = (*horizontal, 0., 0., 0.)
+                self._lid_divergence = horizontal[1]
 
         # Absorb the exact 1D mass inverses into the fixed projection factors.
         # Only use the integration-by-parts reduction at exact Gauss order.
@@ -164,9 +176,9 @@ class Quadrature:
 
         # Form the weak fluxes once: the xy product is shared by both derivatives.
         flux = cp.empty((3, *values.shape[1:]), dtype=cp.float64)
-        lid = self._lid if self._lid is not None else (0., 0., 0.)
+        lid = self._lid if self._lid is not None else (0.,)*6
         _WEAK_PRODUCTS(*samples, *lid, advection[0], advection[1], flux[0], flux[1], flux[2])
-        work = 0. if self._lid is None else _LID_WORK(*samples[:2], advection[0], *self._lid,
+        work = 0. if self._lid is None else _LID_WORK(*samples[:2], advection[0], advection[1], *self._lid,
                                                     self._weight)
         rx_dx, ry_dy = self._derivative_riesz
         right = advection @ ry.T
@@ -178,7 +190,7 @@ class Quadrature:
     def divergence_inf(self, velocity: cp.ndarray, *, with_boundary_data: bool = True) -> cp.ndarray:
         """Maximum physical divergence on the Gauss grid, without sampling unused derivatives."""
         lift = with_boundary_data and self._lid is not None
-        gx = self._lid[1] if self._lid is not None and lift else 0.
+        gx = self._lid_divergence if lift else 0.
         if self._modal is not None or self._modal_fold is not None:
             # phi_k' = -(2k+3) L_{k+1}; combine derivatives in modal space.
             width = self._size+2
@@ -204,7 +216,7 @@ class Quadrature:
         """Integrals of the total lifted velocity, including boundary cross terms."""
         assert self._weight is not None and self._lid is not None
         values, dx, dy = self._sample(velocity)
-        gu, gx, gy = self._lid
-        kinetic = _KINETIC(values[0], values[1], gu, self._weight)
-        return (kinetic, _MODIFIED_ENERGY(kinetic, r), _DIVERGENCE(dx[0], dy[1], gx),
-                _H1(dx[0], dy[0], dx[1], dy[1], gx, gy, self._weight))
+        gu, gx, gy, gv, hx, hy = self._lid
+        kinetic = _KINETIC(values[0], values[1], gu, gv, self._weight)
+        return (kinetic, _MODIFIED_ENERGY(kinetic, r), _DIVERGENCE(dx[0], dy[1], self._lid_divergence),
+                _H1(dx[0], dy[0], dx[1], dy[1], gx, gy, hx, hy, self._weight))

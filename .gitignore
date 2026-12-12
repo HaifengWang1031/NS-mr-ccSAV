@@ -9,6 +9,7 @@ reports/
 /.scratch/
 .venv/
 .venv-fem-mg/
+.venv-fem-gpu/
 .DS_Store
 
 # Local research files stay on disk; only public tools/docs remain tracked.

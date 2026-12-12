@@ -153,7 +153,28 @@ def _tensor(values: cp.ndarray, qx: cp.ndarray, qy: cp.ndarray, weight: cp.ndarr
     return result
 
 
-class Stokes:
+class VelocityForms:
+    """Exact full-space Legendre mass and stiffness for both pressure spaces."""
+
+    def __init__(self, space: Space) -> None:
+        self.space = space
+        self.n = space.size
+        self.width = space.velocity_dofs
+        self._mx, self._px = _axis(self.n, space.lx)
+        self._my, self._py = _axis(self.n, space.ly)
+
+    def _momentum(self, velocity: cp.ndarray, mass: float, viscosity: float) -> cp.ndarray:
+        return _MOMENTUM(velocity.ravel(), self._mx, self._my, self.n, self.width,
+                         mass, viscosity, size=velocity.size).reshape(velocity.shape)
+
+    def mass(self, velocity: cp.ndarray) -> cp.ndarray:
+        return self._momentum(velocity, 1., 0.)
+
+    def stiffness(self, velocity: cp.ndarray) -> cp.ndarray:
+        return self._momentum(velocity, 0., 1.)
+
+
+class Stokes(VelocityForms):
     """Weak Stokes on a rectangle, with component-major velocity and natural pressure order."""
 
     def __init__(self, space: Space, *, tolerance: float, krylov_tolerance: float,
@@ -161,15 +182,11 @@ class Stokes:
         if (not isfinite(tolerance) or tolerance <= 0 or not isfinite(krylov_tolerance)
                 or krylov_tolerance <= 0 or max_iterations < 1 or cache_size < 1):
             raise ValueError('Invalid spectral Stokes controls')
-        self.space = space
+        super().__init__(space)
         self.tolerance = tolerance
         self.krylov_tolerance = krylov_tolerance
         self.max_iterations = max_iterations
         self.cache_size = cache_size
-        self.n = space.size
-        self.width = space.velocity_dofs
-        self._mx, self._px = _axis(self.n, space.lx)
-        self._my, self._py = _axis(self.n, space.ly)
         self._derivative = float(basis.divergence_reference(self.n)[1, 0]) if self.n > 1 else 0.
 
         velocity = _TensorInverse(space, parity=self.n >= _BAND_PARITY_MIN_SIZE)
@@ -200,16 +217,6 @@ class Stokes:
         self.refinement_iterations = 0
         self.solve_calls = self.right_hand_sides = self.helmholtz_applications = 0
         self.total_iterations = 0  # Batched rounds, not a sum of individual lane counts.
-
-    def _momentum(self, velocity: cp.ndarray, mass: float, viscosity: float) -> cp.ndarray:
-        return _MOMENTUM(velocity.ravel(), self._mx, self._my, self.n, self.width,
-                         mass, viscosity, size=velocity.size).reshape(velocity.shape)
-
-    def mass(self, velocity: cp.ndarray) -> cp.ndarray:
-        return self._momentum(velocity, 1., 0.)
-
-    def stiffness(self, velocity: cp.ndarray) -> cp.ndarray:
-        return self._momentum(velocity, 0., 1.)
 
     def inverse_mass(self, load: cp.ndarray) -> cp.ndarray:
         if self._mass_inverse is not None:
@@ -388,4 +395,5 @@ class Stokes:
         mom_error = cp.max(cp.abs(momentum), axis=1) / (1. + cp.max(cp.abs(load), axis=1))
         finite = (cp.isfinite(velocity).all(axis=1) & cp.isfinite(pressure).all(axis=1)
                   & cp.isfinite(mom_error) & cp.isfinite(div_error))
-        return cp.stack((mom_error, div_error, finite), axis=1)
+        valid = finite & (mom_error <= 100*self.tolerance) & (div_error <= 100*self.tolerance)
+        return cp.stack((mom_error, div_error, valid), axis=1)
