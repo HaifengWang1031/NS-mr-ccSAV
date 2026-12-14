@@ -12,6 +12,13 @@
 | `mac_restart_report.py` | MAC 续算只读核验 | 仅依赖 CPU 环境，显式指定运行编号，输出独立报告 |
 | `benchmark_cuda_fem.py` | Taylor–Hood 整步计算与计时 | 单线程 CPU 与单卡 CUDA 匹配网格、载荷、初态和步长，保留各轮计时和误差 |
 | `benchmark_solenoidal.py` | [Legendre 强弱无散比较](../docs/solenoidal.md) | 单次显式运行编号，记录解析误差、散度、阶段残差和原始计时 |
+| `compare_channel_mhd.py` | [通道 MHD](../docs/fourier-legendre-mhd.md) 固定步对照 | 谱总场投到 MAC 面，记录两场相对差 |
+| `fourier_legendre.py` | 通道谱 MHD 三阶 SAV | 计算 CPU/CUDA 计时、同终点 PI 对照或共同初态的分窗重放 |
+| `channel_flux.py`、`channel_branch.py` | Bandaru 普通 SDIRK3 | 磁通排斥启动或逐点继承物理场的单向扫描 |
+| `report_channel_flux.py`、`report_channel_branch.py` | Bandaru 只读报告 | 按显式编号核验快照或窗口记录，见[复现步骤](../docs/fourier-legendre-mhd.md#bandaru) |
+| `benchmark_legendre_mhd.py` | [静壁矩形 MHD 基准](../docs/legendre-mhd.md#h100-与-cuda) | 双场 CPU/CUDA 对照，记录设模、首步、重复积分和误差 |
+| `legendre_mhd_lid.py` | [竖直外场顶盖实验](../docs/legendre-mhd.md#h100-lid) | 在单位方腔分段推进，保存每步诊断、阶段最大残差与指定时刻的齐次系数 |
+| `report_legendre_mhd_lid.py` | 只读时空加密对照 | 按运行编号校验来源和内容，输出场图、收支、谱尾及总场差异，拒绝混用短测和正式实验 |
 | `report_solenoidal.py` | [直接法与低秩法对照](#solenoidal-benchmark) | 按指定运行编号生成 HTML、CSV 和分析清单，不调用求解器 |
 | `benchmark_steps.py` | 会计算的单步计时 | 使用研究侧制造解；不是只读工具，本阶段不迁移参照或改计时语义 |
 | `benchmark_fem_adaptive.py` | 会计算的 FEM 同状态回放/原生自适应计时 | 依赖指定实验 reader、配置与选定源码；保留旧源码兼容导入 |

@@ -1,5 +1,17 @@
 ## 当前能力索引（2026-11-04 文档核对）
 
+2026-12-14 增加 [Fourier–Legendre 双强无散通道 MHD](docs/fourier-legendre-mhd.md)。
+流向周期，静止无滑移平壁施加固定余弦法向磁场，单独保留压降驱动的平均流。
+速度和磁场由旋度构造，按波数预对角化。CPU 及可选 CUDA 共用三阶 SAV 和联合 PI。
+[验证记录](docs/validation.md#fourier-legendre-mhd)区分制造解、MAC、实卡对照、
+磁通排斥和双向扫描。有限时间分支分离不能确定精确分岔点。
+
+2026-12-14 增加 [双强无散 Legendre MHD](docs/legendre-mhd.md)。速度用夹持旋度空间，
+磁场用零边界磁势旋度，独立磁扩散率。复用原时间格式，CPU 自适应以两场联合能量计误差。
+静壁和固定竖直磁通下的光滑顶盖均支持 CPU 与 CUDA 三阶 SAV，顶盖使用实验室系
+零切向电场自然条件。自然节点续算限静壁 CPU。[H100 顶盖实验](docs/legendre-mhd.md#h100-lid)
+与[验证范围](docs/validation.md#legendre-mhd)分别给出复现命令与实测结果。
+
 2026-12-12 新增 [Legendre 逐点无散空间](docs/solenoidal.md)，保留原混合方法。
 CPU 与 CUDA 复用三阶 SAV。约化正定求解后恢复压力并检查全部动量行和散度多项式系数。
 两端默认用稀疏直接法，也可显式选用一维对角化、Woodbury 边界修正与一次残差校正。

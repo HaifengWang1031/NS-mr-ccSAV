@@ -13,6 +13,8 @@
 | `plotting.latex_binary` / `usetex_available` / `latex_style` | PATH 与标准 TeX Live/MacTeX 位置的工具查找、字体样式和上下文恢复；缺 TeX 默认回退 mathtext |
 | `snapshots.report(run, root=..., name=..., fields=...)` | 完整 MAC 快照的图、统计 CSV 和 analysis.json；缺少快照拒绝报告，不补算 |
 | `diagnostics.analyze_runs(inputs, root=...)` | 沿用通用固定步 MAC 诊断记录接口；支持显式失败接受前缀，CSV 保留输入状态，不把失败标为运行成功 |
+| `legendre_mhd_lid.read_run / compare` | 只读[顶盖 MHD 专属记录](../docs/legendre-mhd.md#h100-lid)，按谱系数复原含提升的总场，比较共同时刻的空间和时间加密 |
+| `legendre_mhd_lid_plot.render_history / render_fields` | 从已校验记录绘制物理能量、输入功、加密差异、速度和磁场等，不调用数值模型 |
 
 快照 CLI（不需要 `tools/` 或 `experiments/`）：
 

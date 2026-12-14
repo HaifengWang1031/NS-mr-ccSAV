@@ -1,0 +1,109 @@
+"""Generalized eigenmodes for the velocity and the magnetic curl space."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from scipy.linalg import cholesky, solve_triangular, svd
+
+from .space import Array, ChannelSpace, derivative
+
+
+@dataclass(frozen=True)
+class Modes:
+    # All maps have layout [field, Fourier row, input mode, Legendre degree].
+    axial: Array
+    potential: Array
+    curl: Array
+    eigenvalues: Array
+
+    @classmethod
+    def build(cls, space: ChannelSpace, weight: float) -> Modes:
+        """Normalize for the integral of |velocity|² + weight*|magnetic perturbation|²."""
+        maps = np.empty((3, *space.shape, space.n+4))
+        values = np.empty(space.shape)
+        norm = 2./(2*np.arange(space.n+4)+1)
+        for field in range(2):
+            for k in range(space.kmax+1):
+                u, p, curl = space.raw(bool(field), k)
+                transverse = k*space.kappa*p
+                mass = (u.T*norm)@u+(transverse.T*norm)@transverse
+                # Whiten M=R^T R and factor the weighted curl rather than its
+                # normal equations. Squaring the condition number loses accuracy
+                # in the low eigenmodes on fine wall-normal spaces.
+                R = cholesky(mass)
+                weighted = np.sqrt(norm)[:, None]*curl
+                whitened = solve_triangular(R, weighted.T, trans='T').T
+                _, singular, vh = svd(whitened, full_matrices=False, lapack_driver='gesvd')
+                V = solve_triangular(R, vh[::-1].T)
+                V *= np.sign(V[np.argmax(abs(V), axis=0), np.arange(space.n)])
+                lam = singular[::-1]**2
+                if lam[0] <= 0.:
+                    raise ArithmeticError('Nonpositive channel diffusion eigenvalue')
+                if field:
+                    V /= np.sqrt(weight)
+                maps[:, field, k] = (np.stack((u, p, curl))@V).transpose(0, 2, 1)
+                values[field, k] = lam
+        # Positive and negative phases share a single factorization.
+        s = space.kmax+1
+        maps[:, :, s:] = maps[:, :, 1:s]
+        values[:, s:] = values[:, 1:s]
+        return cls(maps[0], maps[1], maps[2], values)
+
+
+def apply_rows(vector: Any, maps: Any) -> Any:
+    """Apply independent row maps to one vector or a leading batch."""
+    return (vector[..., None, :]@maps)[..., 0, :]
+
+
+class Diagonal:
+    """Pure modal shifts, full polynomial and physical divergence checks per RHS."""
+
+    def __init__(self, space: ChannelSpace, modes: Modes, ratio: float, xp: Any = np) -> None:
+        self.xp, self.shape = xp, space.shape
+        self.size = int(np.prod(space.shape))
+        self.X = xp.asarray(space.fourier(space.x))
+        self.Z = xp.asarray(np.polynomial.legendre.legvander(space.quadrature[0], space.n+3))
+        self.partner = xp.asarray(space.partner)
+        self.wave = xp.asarray(space.signed[:, None])
+        self.rates = xp.asarray((modes.eigenvalues*np.array([1., ratio])[:, None, None]).ravel())
+        self.axial = xp.asarray(modes.axial)
+        # Form transverse coefficients first. Differentiate those coefficients
+        # separately from the x derivative of the axial field in every solve.
+        transverse = modes.potential[:, space.partner]*space.signed[None, :, None, None]
+        transverse[0] *= -1
+        self.transverse = xp.asarray(transverse)
+        self.dz = xp.asarray(derivative(np.eye(space.n+4)).T)
+
+    def matmul(self, left: Any, right: Any) -> Any:
+        """Dense contractions, overridable by a capture-safe CUDA implementation."""
+        return left@right
+
+    def rows(self, vector: Any, maps: Any) -> Any:
+        return self.matmul(vector[..., None, :], maps)[..., 0, :]
+
+    def divergence(self, vectors: Any) -> tuple[Any, Any]:
+        q = vectors.reshape(-1, *self.shape)
+        paired = q[:, :, self.partner, :]
+        dx = self.wave*self.rows(q, self.axial)[:, :, self.partner, :]
+        dz = self.matmul(self.rows(paired, self.transverse), self.dz)
+        coefficients = dx+dz
+        return coefficients, self.matmul(self.matmul(self.X, coefficients), self.Z.T)
+
+    def checks(self, vectors: Any) -> tuple[Any, Any]:
+        modal, physical = self.divergence(vectors)
+        return (self.xp.abs(modal).max(axis=(-2, -1)), self.xp.abs(physical).max(axis=(-2, -1)))
+
+    def solve(self, rhs: Any, mass: float, viscosity: float, tol: float) -> tuple[Any, Any]:
+        """Each input row is a separate right-hand side in energy coordinates."""
+        xp = self.xp
+        denominator = mass+viscosity*self.rates
+        fields = rhs/denominator
+        defect = mass*fields+viscosity*(fields*self.rates)-rhs
+        residual = xp.abs(defect).max(axis=1)/(1+xp.abs(rhs).max(axis=1))
+        modal, physical = self.checks(fields)
+        constraint = xp.maximum(modal, physical).max(axis=1)
+        valid = (xp.isfinite(fields).all(axis=1) & (residual <= tol)
+                 & (constraint <= tol*(1+xp.abs(fields).max(axis=1))))
+        return fields, xp.stack((residual, constraint, valid, physical.max(axis=1)), axis=1)

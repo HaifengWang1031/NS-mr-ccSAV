@@ -13,5 +13,20 @@
   ],
   "pressure-free MHD scheme compatibility": [
     "tests/core/test_fourier_mhd.py::test_all_registered_schemes_preserve_the_pressure_free_mhd_rest_state"
+  ],
+  "double solenoidal Fourier-Legendre channel MHD": [
+    "tests/core/test_fourier_legendre.py::test_stream_modes_mean_flow_and_prescribed_flux",
+    "tests/core/test_fourier_legendre.py::test_energy_modes_and_two_shifted_columns_against_direct_quadrature",
+    "tests/core/test_fourier_legendre.py::test_rotation_lorentz_and_induction_exchange_with_nonzero_wall_field",
+    "tests/core/test_fourier_legendre.py::test_joint_pi_rejection_and_custom_force",
+    "tests/core/test_fourier_legendre_accuracy.py::test_coupled_manufactured_solution_is_third_order"
+  ],
+  "double solenoidal Legendre MHD": [
+    "tests/core/test_magnetic.py::test_shifted_columns_match_field_and_current_quadrature",
+    "tests/core/test_legendre_mhd.py::test_unforced_exchange_and_off_grid_wall_traces",
+    "tests/core/test_legendre_mhd.py::test_forced_velocity_and_magnetic_field_are_third_order",
+    "tests/core/test_legendre_mhd_adaptive.py::test_first_rejection_and_magnetic_error_control",
+    "tests/core/test_legendre_mhd_checkpoint.py::test_restart_after_rejection_preserves_every_node_and_both_pi_histories",
+    "tests/core/test_legendre_mhd_lid.py::test_forced_lid_equilibrium_survives_unequal_steps"
   ]
 }

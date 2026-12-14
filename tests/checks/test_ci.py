@@ -12,6 +12,9 @@ def test_default_type_check_includes_public_compute_and_report_commands():
     config = tomllib.loads((PROJECT/'pyproject.toml').read_text())
     files = set(config['tool']['mypy']['files'])
     for tool in ('benchmark_cuda_fem', 'benchmark_solenoidal', 'report_solenoidal',
+                 'benchmark_legendre_mhd', 'legendre_mhd_lid', 'report_legendre_mhd_lid',
+                 'fourier_legendre', 'compare_channel_mhd', 'channel_flux', 'report_channel_flux',
+                 'channel_branch', 'report_channel_branch',
                  'mac_restart', 'mac_restart_report'):
         assert f'tools/{tool}.py' in files
 

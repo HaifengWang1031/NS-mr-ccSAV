@@ -86,7 +86,7 @@ t = 0.50   max error = 3.52e-10   max div = 1.65e-15
 
 ## 当前算法与支持范围
 
-先按几何和边界条件选空间模型。五类离散中，Legendre 提供混合与逐点无散两种形式。
+先按几何和边界条件选空间模型。矩形 Legendre 提供混合与逐点无散两种形式。
 
 | 区域与边界条件 | 空间离散 | 线性求解方式 | CUDA 入口 |
 | --- | --- | --- | --- |
@@ -95,13 +95,14 @@ t = 0.50   max error = 3.52e-10   max div = 1.65e-15
 | 矩形，齐次壁或固定光滑多项式顶盖 | [逐点无散 Legendre](docs/solenoidal.md) | 旋度基约化，直接法或 Woodbury 边界修正 | `CudaSolenoidalSpectral` |
 | 双周期矩形 | [Fourier–Leray](docs/fourier.md) | 按波数求解，严格 $2/3$ 去混叠 | `CudaFourier` |
 | 流向周期，上下无滑移 | [Channel MAC](docs/channel.md) | 稀疏直接法、流向 FFT 与法向带状 LU | 仅 CPU |
+| 流向周期，静止平壁给定余弦法向磁场 | [双强无散通道 MHD](docs/fourier-legendre-mhd.md) | Fourier–Legendre 分模态对角缩放 | `CudaFourierLegendreMHD` |
 | 三角网格，含复杂边界 | [Taylor–Hood 有限元](docs/fem.md) | 一致质量 P2/P1，直接法或[迭代后端](docs/fem-multigrid.md) | `CudaFEM`，限齐次无滑移封闭域 |
 
 **怎样选择两种 Legendre 方法？** 混合法在压力测试空间中满足弱不可压约束。若要求离散速度多项式的散度逐点为零，选 `SolenoidalModel`。它用旋度基构造速度，再恢复阶段压力。切换模型时应[重新投影初值](docs/solenoidal.md#从现有求解器开始)。恒速顶盖的角点跳跃超出当前光滑顶盖的适用范围。
 
 大网格 MAC 可直接使用 [`WallReducedStokes`](docs/numerics.md#空间算子与-stokes-求解)，或给 `TensorStokes` 配置 `wall_cross` 预条件器。前者在切向壁面自由度上求解修正，后者在压力空间迭代。
 
-**其他方程** · [扰动 Boussinesq](docs/boussinesq.md) · [周期 MHD](docs/fourier.md#双周期不可压电阻-mhd) · [通道 MHD](docs/channel.md#bandaru-通道-mhd) · [两层准地转 QG](docs/fourier.md#双周期两层准地转-qg) · [Hele–Shaw / Brinkman](docs/hele-shaw.md)
+**其他方程** · [扰动 Boussinesq](docs/boussinesq.md) · [周期 MHD](docs/fourier.md#双周期不可压电阻-mhd) · [双强无散矩形 MHD](docs/legendre-mhd.md) · [通道 MAC MHD](docs/channel.md#bandaru-通道-mhd) · [通道谱 MHD](docs/fourier-legendre-mhd.md) · [两层准地转 QG](docs/fourier.md#双周期两层准地转-qg) · [Hele–Shaw / Brinkman](docs/hele-shaw.md)
 
 ## 时间推进
 
@@ -127,7 +128,7 @@ t = 0.50   max error = 3.52e-10   max div = 1.65e-15
 | 依赖组 | 支持的模型 |
 | --- | --- |
 | `gpu` | MAC、[混合 Legendre](docs/spectral.md#cuda-legendre)、[Fourier NS 与 MHD](docs/fourier.md#cuda-fourier) |
-| `gpu-fem` | 上述模型，以及[逐点无散 Legendre](docs/solenoidal.md#cuda-与验证) 和 [Taylor–Hood FEM](docs/fem.md#cuda-fem) |
+| `gpu-fem` | 上述模型，以及[逐点无散 Legendre](docs/solenoidal.md#cuda-与验证)、[静壁矩形 MHD](docs/legendre-mhd.md#h100-与-cuda)、[外加磁场顶盖 MHD](docs/legendre-mhd.md#h100-lid)、[Fourier–Legendre 通道 MHD](docs/fourier-legendre-mhd.md) 和 [Taylor–Hood FEM](docs/fem.md#cuda-fem) |
 
 要运行全部 GPU 测试，在获得 GPU 资源后执行以下命令。用 `-ra` 检查是否有测试因依赖或设备缺失而跳过。
 

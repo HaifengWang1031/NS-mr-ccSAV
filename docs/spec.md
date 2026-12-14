@@ -16,9 +16,32 @@ The implemented scheme registry contains six names: `imex_euler/imex_euler_mrsav
 `sdirk2/sdirk2_mrsav`, and `sdirk3/sdirk3_mrsav`. They have velocity design orders
 1/2/3 and 1/2/4 stages. All support fixed and prescribed positive steps; the four
 SDIRK schemes additionally provide embedded I/PI adaptivity. Euler has no embedded
-or step-doubling estimator. The five current spatial Models are no-slip MAC,
-Legendre, doubly periodic Fourier, Channel MAC, and Taylor–Hood P2/P1 FEM.
+or step-doubling estimator. Current spatial families include no-slip MAC, Legendre, doubly
+periodic Fourier, Channel MAC, Fourier–Legendre channels and Taylor–Hood P2/P1 FEM.
 Experiment-specific choices can be narrower than the common solver API.
+
+[Fourier–Legendre channel MHD](fourier-legendre-mhd.md) uses one periodic wavelength,
+no-slip walls, prescribed sinusoidal normal flux and an independent pressure-driven
+mean flow. Check both solenoidal fields in modal and physical space, each shifted
+column and the weighted energy exchange. Use a primitive-variable manufactured
+solution and compare with Channel MAC on native faces. CPU supports ordinary
+and SAV SDIRK3. Resident CUDA supports the constant drive with SDIRK3-mr-ccSAV.
+Distinguish matched-time joint PI, independent trajectories and windowed replay.
+Sweep Q by preserving physical fields under the change of magnetic energy weight.
+A window drift test cannot certify a bifurcation or a steady solution.
+
+[Legendre MHD](legendre-mhd.md) combines no-slip curl velocities with Dirichlet
+magnetic potentials. Use full polynomial divergence checks for both fields,
+separate diffusivities and a common quadrature for energy exchange. Exercise
+off-grid wall traces, independent manufactured forcing, rejected trials and
+accepted natural-node restart for static walls on the CPU. Both wall models
+support resident CUDA SDIRK3-mr-ccSAV. The smooth-lid extension fixes vertical flux
+and imposes zero laboratory tangential electric field naturally. Its wall current
+can be nonzero. Check a compatible steady polynomial independently of the
+transient uniform-field startup. Keep the lid work in both scalar correction and
+residual checks. Verify physical total fields, fused forces, rejected trials and
+full-step CPU/CUDA agreement. For grid studies compare matching physical times
+and record time-step refinement separately from spatial refinement.
 
 Legendre now has two velocity spaces. The opt-in [curl space](solenoidal.md) requires
 at least three modes per axis. It retains the packed velocity layout but changes the

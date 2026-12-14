@@ -52,6 +52,13 @@
 | CUDA 驻留 MAC | [CudaMAC](../solver_gpu/mac/model.py)、[ADR 0003](adr/0003-gpu-resident-mac.md) | 可选 CUDA 依赖、显式全场传输、仅三阶 SAV 设备接口；不改变 CPU 默认路径 |
 | CUDA 驻留 Legendre | [CudaSpectral](../solver_gpu/spectral/model.py)、[谱离散](spectral.md#cuda-legendre) | 复用 CPU 基、求积和时间格式；保留压力规范、完整弱方程及物理散度 |
 | Legendre 逐点无散 | [CPU 模型](../solver/spectral/solenoidal_model.py)、[CUDA 解算](../solver_gpu/spectral/_solenoidal.py)、[接口](solenoidal.md) | 独立旋度空间，完整散度系数，恢复压力后检查原动量方程 |
+| 矩形双强无散 MHD | [CPU 模型](../solver/spectral/mhd.py)、[磁场解算](../solver/spectral/magnetic.py)、[接口](legendre-mhd.md) | 速度与磁势按 [x,y] 存储，共用求积与弱载荷，联合能量控制两场误差 |
+| 双强无散通道 MHD | [CPU 模型](../solver/fourier_legendre/model.py)、[CUDA 模型](../solver_gpu/fourier_legendre/model.py)、[方法](fourier-legendre-mhd.md) | 流向周期，法向 Legendre。平均流独立，两场共用能量坐标和分模态缩放 |
+| 通道 MHD 实验 | [对照](../tools/compare_channel_mhd.py)、[计时和 PI](../tools/fourier_legendre.py)、[启动](../tools/channel_flux.py)、[扫描](../tools/channel_branch.py) | 显式运行编号。只读[启动报告](../tools/report_channel_flux.py)和[分支报告](../tools/report_channel_branch.py)检查来源、时间和校验和 |
+| 光滑顶盖 MHD | [CPU 提升模型](../solver/spectral/mhd_lid.py)、[CUDA 提升模型](../solver_gpu/spectral/mhd_lid.py) | 共享总场与提升功表达式。保存齐次速度与磁势，实验室系零切向电场。固定黏性项进入阶段载荷，SAV 校正与残差均计入提升功 |
+| 顶盖 MHD 加密实验 | [计算](../tools/legendre_mhd_lid.py)、[只读重构](../postprocess/legendre_mhd_lid.py)、[绘图](../postprocess/legendre_mhd_lid_plot.py)、[报告](../tools/report_legendre_mhd_lid.py) | 独立运行编号和来源，按步记录能量及残差，显式选择同阶段同源运行，以总场正交系数比较共同时刻。末段状态仅供核验 |
+| CUDA 矩形 MHD | [设备模型](../solver_gpu/spectral/mhd.py)、[磁场块](../solver_gpu/spectral/_magnetic.py)、[阶段操作](../solver_gpu/spectral/_mhd_stage.py) | 共享三阶 SAV，磁场双列图重放与移位原位更新，使用 gpu-fem 环境 |
+| 矩形 MHD 断点 | [运行层](../run_support/legendre_mhd_checkpoint.py) | 独立 HDF5 格式，静壁 CPU 自然接受节点，三张系数表、标量与完整控制器历史 |
 | CUDA 驻留 Fourier | [CUDA Fourier 模型](../solver_gpu/fourier/model.py)、[周期 Fourier](fourier.md#cuda-fourier) | 复用周期网格与时间格式；频带、NS 压力规范及完整物理散度不变 |
 | CUDA 驻留 FEM | [CudaFEM](../solver_gpu/fem/model.py)、[使用与边界](fem.md#cuda-fem) | CPU 建立空间和稀疏图，GPU 处理求积、双右端 Stokes 及原方程检查 |
 | I/PI 配置与序列化 | [公共控制器](../solver/adaptivity/__init__.py)；`experiments/controllers.py` 为本地配置 adapter | 实验默认值与启用策略留在本地实验配置中 |
@@ -182,6 +189,20 @@ HDF5 记录契约不作为本模型的温度记录接口。见 [Boussinesq 说�
 Leray 消去阶段压力，感应方程用反对称通量。阶段残差针对完整投影方程，散度覆盖两个场
 全部格点。消去的压力以空数组表示，其公开范数为零，六种registry格式均可通过零解
 接口回归；这不扩大非零物理算例的阶数/稳定性资格。实验入口首期仍开放两种SDIRK3固定步。
+
+[`FourierLegendreMHD`](../solver/fourier_legendre/model.py) 的能量坐标按
+`(2, 2*K+1, n)` 展平，场序为速度、磁扰动，流向序为平均、余弦、正弦。
+[空间](../solver/fourier_legendre/space.py)定义壁基与解析调和场，
+[模态](../solver/fourier_legendre/modes.py)拥有广义特征基、移位和双场全散度，
+[变换](../solver/fourier_legendre/fields.py)拥有公共求积、总场和能量配对。
+换 $Q$ 用 `transfer` 保留物理场。CUDA 从同一个 CPU 模型上传基，
+[阶段适配器](../solver_gpu/fourier_legendre/_stage.py)使用 `gpu-fem` 的 cuBLAS 绑定，
+支持直接执行与图重放，时间公式仍在共享三阶 SAV 内。只比较同一基下的谱系数。
+启动和双向扫描的普通 SDIRK3 记录与 CUDA 三阶 SAV 记录分开，
+分窗重放每窗从 CPU 状态开始，不能替代连续轨迹的比较。覆盖
+[算子](../tests/core/test_fourier_legendre.py)、[精度](../tests/core/test_fourier_legendre_accuracy.py)、
+[实卡](../tests/gpu/test_fourier_legendre.py)与[记录检查](../tests/checks/test_fourier_legendre_workflow.py)。
+
 [`ChannelMHD`](../solver/channel/mhd.py) 是流向周期、静止无滑移壁的独立二维电阻 MHD 模型。
 速度复用 Channel MAC 与流向 FFT Stokes（一次组装几何带，不同移位精确分解）；
 SAV 的同移位双右端批量推进速度与磁扩散，诊断仍逐列检查。磁场以顶点磁通函数的齐次扰动推进，

@@ -115,6 +115,9 @@ See experiment entry points（本地材料：`../experiments/channel_ns/README.m
 
 ## Bandaru 通道 MHD
 
+同一压降和壁面磁场也可选 [Fourier–Legendre 通道 MHD](fourier-legendre-mhd.md)。
+两种离散分别保存面值和谱系数。`python -m tools.compare_channel_mhd` 将谱场按 MAC 面积分再比较。
+
 [`solver.channel.mhd.ChannelMHD`](../solver/channel/mhd.py) 复用上述速度壁面、算子及 FFT Stokes，
 不是通过配置为 `ChannelModel` 加磁场。驱动为定常流向加速度。流向取一个磁场波长；
 \(H=2\)、论文坐标 \(z=y-1\)。以壁上 \(a=A\sin(\kappa x)/\kappa\) 的离散调和延拓
