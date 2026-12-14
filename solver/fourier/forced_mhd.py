@@ -37,19 +37,15 @@ class ForcedFourierMHD(FourierMHD):
         if callable(force):
             self.force = lambda t: self._validated_force(np.asarray(force(t)))
         else:
-            constant = self._validated_force(np.array(force, copy=True))
+            constant = self._validated_force(np.asarray(force))
             constant.flags.writeable = False
             self._constant_force = constant
             self.force = lambda t: constant
 
     def _validated_force(self, value: ComplexArray) -> ComplexArray:
-        if value.shape != self._zero.shape:
-            raise ValueError('Expected paired MHD forcing')
-        for block in value:
-            self.space.check_velocity(block)
-        if self.physical_divergence_inf(value) > self.tolerance*(1+self.max_abs(value)):
-            raise ValueError('MHD forcing must be divergence free')
-        return value
+        if value.shape != (2, 2, *self.space.spectral_shape):
+            raise ValueError('Expected paired Cartesian MHD forcing')
+        return self.basis.compress(value, tolerance=self.tolerance)
 
     def diagnostics_from_vector(self, state: MHDState, z: ComplexArray) -> dict[str, float]:
         s = self.space
@@ -61,8 +57,8 @@ class ForcedFourierMHD(FourierMHD):
                       power_B=self.inner(z[1], forcing[1])/s.area,
                       potential_squared=.5*self.inner(a, a)/s.area,
                       power_Q=self.inner(a, ga)/s.area,
-                      mean_u=float(z[0, 0, 0, 0].real), mean_v=float(z[0, 1, 0, 0].real),
-                      mean_Bx=float(z[1, 0, 0, 0].real), mean_By=float(z[1, 1, 0, 0].real))
+                      mean_u=float(z[0, 0, 0, 0].real), mean_v=float(z[0, 0, 0, 0].imag),
+                      mean_Bx=float(z[1, 0, 0, 0].real), mean_By=float(z[1, 0, 0, 0].imag))
         for name, multiplier in (('small', self.small), ('large', self.large)):
             result['dissipation_E_'+name] = self.inner(z, multiplier*z)/s.area
             result['dissipation_Q_'+name] = self.inner(a, multiplier*a)/s.area
@@ -77,7 +73,9 @@ class ForcedFourierMHD(FourierMHD):
 
 def flux_potential(space: FourierSpace, magnetic: ComplexArray) -> ComplexArray:
     """Zero-mean a for B=(a_y,-a_x), also valid for an induction load."""
-    return 1j*(space.kx*magnetic[1]-space.ky*magnetic[0])*space.inverse_k2
+    if magnetic.shape != (1, *space.spectral_shape):
+        raise ValueError('Expected one magnetic coordinate per mode')
+    return -magnetic[0]*np.sqrt(space.inverse_k2)
 
 
 SAMPLED_SPECTRA = ('Pi_E', 'Pi_Q', 'E_u', 'E_B')

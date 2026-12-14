@@ -59,6 +59,8 @@ files = [
     "tools/__init__.py", "tools/plot_speed_snapshots.py", "tools/worktree_check.py",
     "tools/benchmark_legendre_mhd.py", "tools/benchmark_cuda_fem.py", "tools/benchmark_solenoidal.py",
     "tools/legendre_mhd_lid.py", "tools/report_legendre_mhd_lid.py",
+    "tools/benchmark_fourier.py", "tools/report_fourier.py",
+    "tools/benchmark_spectral_flux.py", "tools/report_spectral_flux.py",
     "tools/fourier_legendre.py", "tools/compare_channel_mhd.py",
     "tools/channel_flux.py", "tools/report_channel_flux.py",
     "tools/channel_branch.py", "tools/report_channel_branch.py",

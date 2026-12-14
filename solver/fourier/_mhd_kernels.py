@@ -119,13 +119,24 @@ def linear_residual_squares_parallel(velocity: ComplexArray, multiplier: RealArr
     return linear, defect_max, rhs_max, convection_max
 
 
+@njit(inline='always')
+def _mode_divergence(value: complex, x: float, y: float, ex: float, ey: float) -> complex:
+    # Reconstruct components before differentiating to measure roundoff. Both
+    # means packed in the origin have zero derivative.
+    a = 1j*value
+    return 1j*(x*(ex*a)+y*(ey*a))
+
+
 @njit(cache=True)
-def divergence(z: ComplexArray, kx: RealArray, ky: RealArray, result: ComplexArray) -> None:
+def divergence(z: ComplexArray, kx: RealArray, ky: RealArray, ex: RealArray,
+               ey: RealArray, result: ComplexArray) -> None:
     _, _, ny, nk = z.shape
     for field in range(2):
         for j in range(ny):
             for i in range(nk):
-                result[field, j, i] = 1j*(kx[j, i]*z[field, 0, j, i]+ky[j, i]*z[field, 1, j, i])
+                result[field, j, i] = _mode_divergence(
+                    z[field, 0, j, i], kx[j, i], ky[j, i], ex[j, i], ey[j, i],
+                )
 
 
 @njit(inline='always')
@@ -153,7 +164,7 @@ def products_parallel(fields: RealArray, result: RealArray) -> None:
 
 @njit(inline='always')
 def _project_flux_row(flux: ComplexArray, kx: RealArray, ky: RealArray,
-                      inverse_k2: RealArray, mask: NDArray[np.bool_], scale: float,
+                      inverse_norm: RealArray, mask: NDArray[np.bool_], scale: float,
                       result: ComplexArray, j: int) -> None:
     for i in range(flux.shape[2]):
         x, y = kx[j, i], ky[j, i]
@@ -162,32 +173,29 @@ def _project_flux_row(flux: ComplexArray, kx: RealArray, ky: RealArray,
         diff = (flux[0, j, i]*scale)*keep
         uv = (flux[1, j, i]*scale)*keep
         emf = (flux[2, j, i]*scale)*keep
-        # Curl of the momentum flux, scaled by -1/k². Its gradient
-        # rotated by 90 degrees is the Leray projection.
-        transverse = ((x*x-y*y)*uv-(x*y)*diff)*inverse_k2[j, i]
-        result[0, 0, j, i] = (-1j*y)*transverse
-        result[0, 1, j, i] = (1j*x)*transverse
-        result[1, 0, j, i] = (-1j*y)*emf
-        result[1, 1, j, i] = (1j*x)*emf
+        # Contract both flux divergences with the conjugate of i*(-y,x)/|k|.
+        inv = inverse_norm[j, i]
+        result[0, 0, j, i] = ((x*x-y*y)*uv-(x*y)*diff)*inv
+        result[1, 0, j, i] = ((x*x+y*y)*inv)*emf
 
 
 @njit(cache=True)
-def projected_flux(flux: ComplexArray, kx: RealArray, ky: RealArray,
-                   inverse_k2: RealArray, mask: NDArray[np.bool_], scale: float) -> ComplexArray:
+def transverse_flux(flux: ComplexArray, kx: RealArray, ky: RealArray,
+                   inverse_norm: RealArray, mask: NDArray[np.bool_], scale: float) -> ComplexArray:
     _, ny, nk = flux.shape
-    result = np.empty((2, 2, ny, nk), dtype=np.complex128)
+    result = np.empty((2, 1, ny, nk), dtype=np.complex128)
     for j in range(ny):
-        _project_flux_row(flux, kx, ky, inverse_k2, mask, scale, result, j)
+        _project_flux_row(flux, kx, ky, inverse_norm, mask, scale, result, j)
     return result
 
 
 @njit(cache=True, parallel=True)
-def projected_flux_parallel(flux: ComplexArray, kx: RealArray, ky: RealArray,
-                            inverse_k2: RealArray, mask: NDArray[np.bool_], scale: float) -> ComplexArray:
+def transverse_flux_parallel(flux: ComplexArray, kx: RealArray, ky: RealArray,
+                            inverse_norm: RealArray, mask: NDArray[np.bool_], scale: float) -> ComplexArray:
     _, ny, nk = flux.shape
-    result = np.empty((2, 2, ny, nk), dtype=np.complex128)
+    result = np.empty((2, 1, ny, nk), dtype=np.complex128)
     for j in prange(ny):  # type: ignore[attr-defined]
-        _project_flux_row(flux, kx, ky, inverse_k2, mask, scale, result, j)
+        _project_flux_row(flux, kx, ky, inverse_norm, mask, scale, result, j)
     return result
 
 
@@ -229,47 +237,47 @@ def physical_absmax_parallel(fields: RealArray) -> RealArray:
 
 @njit(inline='always')
 def _shifted_row(rhs: ComplexArray, diagonal: RealArray, inverse: RealArray,
-                 kx: RealArray, ky: RealArray, mask: NDArray[np.bool_], div: ComplexArray,
+                 kx: RealArray, ky: RealArray, ex: RealArray, ey: RealArray,
+                 mask: NDArray[np.bool_], div: ComplexArray,
                  result: ComplexArray, field: int, j: int) -> tuple[float, float, bool]:
     rhs_max2 = residual_max2 = 0.
     invalid = False
     dfield = 0 if diagonal.shape[0] == 1 else field
     for i in range(rhs.shape[3]):
-        ax, ay = rhs[field, 0, j, i], rhs[field, 1, j, i]
-        if not mask[j, i] and (ax != 0. or ay != 0.):
+        a = rhs[field, 0, j, i]
+        if not mask[j, i] and a != 0.:
             invalid = True
         d, inv = diagonal[dfield, j, i], inverse[dfield, j, i]
-        vx = inv*ax
-        vy = inv*ay
-        result[field, 0, j, i] = vx
-        result[field, 1, j, i] = vy
-        div[field, j, i] = 1j*(kx[j, i]*vx+ky[j, i]*vy)
-        rx, ry = d*vx-ax, d*vy-ay
-        a2 = ax.real*ax.real+ax.imag*ax.imag
-        b2 = ay.real*ay.real+ay.imag*ay.imag
-        if np.isnan(a2) or np.isnan(b2):
+        v = inv*a
+        result[field, 0, j, i] = v
+        div[field, j, i] = _mode_divergence(v, kx[j, i], ky[j, i], ex[j, i], ey[j, i])
+        residual = d*v-a
+        a2 = a.real*a.real+a.imag*a.imag
+        if np.isnan(a2):
             invalid = True
-        rhs_max2 = max(rhs_max2, a2, b2)
-        ex = rx.real*rx.real+rx.imag*rx.imag
-        ey = ry.real*ry.real+ry.imag*ry.imag
-        if np.isnan(ex) or np.isnan(ey):
+        rhs_max2 = max(rhs_max2, a2)
+        error2 = residual.real*residual.real+residual.imag*residual.imag
+        if np.isnan(error2):
             residual_max2 = np.inf
-        residual_max2 = max(residual_max2, ex, ey)
+        residual_max2 = max(residual_max2, error2)
     return rhs_max2, residual_max2, invalid
 
 
 @njit(cache=True)
 def shifted_column(rhs: ComplexArray, diagonal: RealArray, inverse: RealArray,
-                   kx: RealArray, ky: RealArray, mask: NDArray[np.bool_], div: ComplexArray
+                   kx: RealArray, ky: RealArray, ex: RealArray, ey: RealArray,
+                   mask: NDArray[np.bool_], div: ComplexArray
                    ) -> tuple[ComplexArray, float, float, bool]:
     """Solve and check band, finite loads and the original equation on every mode."""
-    _, _, ny, nk = rhs.shape
-    result = np.empty((2, 2, ny, nk), dtype=np.complex128)
+    ny = rhs.shape[2]
+    result = np.empty(rhs.shape, dtype=np.complex128)
     rhs_max2 = residual_max2 = 0.
     invalid = False
     for field in range(2):
         for j in range(ny):
-            a2, e2, bad = _shifted_row(rhs, diagonal, inverse, kx, ky, mask, div, result, field, j)
+            a2, e2, bad = _shifted_row(
+                rhs, diagonal, inverse, kx, ky, ex, ey, mask, div, result, field, j,
+            )
             rhs_max2 = max(rhs_max2, a2)
             residual_max2 = max(residual_max2, e2)
             invalid = invalid or bad
@@ -278,16 +286,17 @@ def shifted_column(rhs: ComplexArray, diagonal: RealArray, inverse: RealArray,
 
 @njit(cache=True, parallel=True)
 def shifted_column_parallel(rhs: ComplexArray, diagonal: RealArray, inverse: RealArray,
-                            kx: RealArray, ky: RealArray, mask: NDArray[np.bool_], div: ComplexArray
+                            kx: RealArray, ky: RealArray, ex: RealArray, ey: RealArray,
+                            mask: NDArray[np.bool_], div: ComplexArray
                             ) -> tuple[ComplexArray, float, float, bool]:
-    _, _, ny, nk = rhs.shape
-    result = np.empty((2, 2, ny, nk), dtype=np.complex128)
+    ny = rhs.shape[2]
+    result = np.empty(rhs.shape, dtype=np.complex128)
     maxima = np.empty((2*ny, 2), dtype=np.float64)
     bad = np.empty(2*ny, dtype=np.bool_)
     for row in prange(2*ny):  # type: ignore[attr-defined]
         field, j = divmod(np.int64(row), ny)
         maxima[row, 0], maxima[row, 1], bad[row] = _shifted_row(
-            rhs, diagonal, inverse, kx, ky, mask, div, result, field, j,
+            rhs, diagonal, inverse, kx, ky, ex, ey, mask, div, result, field, j,
         )
     rhs_max2 = residual_max2 = 0.
     invalid = False

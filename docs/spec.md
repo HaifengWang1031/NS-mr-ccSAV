@@ -20,6 +20,36 @@ or step-doubling estimator. Current spatial families include no-slip MAC, Legend
 periodic Fourier, Channel MAC, Fourier–Legendre channels and Taylor–Hood P2/P1 FEM.
 Experiment-specific choices can be narrower than the common solver API.
 
+[Doubly periodic Fourier](fourier.md) uses a unit transverse basis for NS,
+resistive MHD and forced MHD on CPU and CUDA. Store one complex coefficient per
+retained nonzero mode per field. Pack the two real means at the origin.
+Keep forward-normalized rFFT weights, strict $2/3$ dealiasing and real collocated
+exports. Check solenoidality before encoding a Cartesian state or MHD force.
+The two-layer QG streamfunctions and channel discretizations keep their own layouts.
+
+NS convection and external loads retain both components. The CPU and CUDA
+model solves return velocity coordinates. The CPU `FourierStokes.solve` and
+`solve_columns` interfaces export both Cartesian components. Recover zero-mean
+pressure from the longitudinal load and check the original momentum equation,
+steady mean compatibility and full physical divergence separately for each
+right-hand side. MHD advances both fields in transverse coordinates. Check the
+reduced momentum and induction equations, both physical divergences and the
+joint energy pairing. Test nonzero means, guide fields, drag, energy and magnetic
+potential budgets, rejected trials and accepted-node restarts.
+
+For transverse Fourier NS use the divergence of the three dealiased momentum
+fluxes. Keep the skew form for general Cartesian inputs. Rectangular curl NS and
+MHD transport expects solenoidal stage fields and exact Gauss integration of
+tested products. Preserve full pressure loads, stationary lid work and the
+magnetic traction on a moving wall. Compare against independently differentiated
+fields before measuring [nonlinear and full-step timings](validation.md#spectral-flux).
+
+Label new spectra with `fourier_solenoidal` and `transverse_complex_v1`. Preserve
+historical record identities and restart checks. The [fixed-step report](../tools/report_fourier.py)
+accepts explicit old/new pairs and compares matching runs at the same nodes.
+Validate provenance, checksums, sampled fields, stage defects and diagnostics
+before reporting timings. See [validation and limits](validation.md#fourier-single).
+
 [Fourier–Legendre channel MHD](fourier-legendre-mhd.md) uses one periodic wavelength,
 no-slip walls, prescribed sinusoidal normal flux and an independent pressure-driven
 mean flow. Check both solenoidal fields in modal and physical space, each shifted
@@ -465,7 +495,12 @@ supersede this section's original two-scheme and fixed-step scope.
 
 Latest confirmed refinements: place modules directly under solver/ (no nextgen/). Manage the environment with uv, commit uv.lock, and use uv run for all commands.
 
-2026-10-04 confirmed extension: an independent doubly periodic Fourier–Leray model under `solver/fourier/`, reusing all four existing SDIRK/mr-ccSAV methods and I/PI drivers. Real collocated exported fields, internal normalized complex rFFT coefficients, strict 2/3 filtering, unprojected nonlinear/force loads, full shifted velocity-pressure residuals, explicit mean-mode conventions. Dedicated `experiments/periodic_ns` run/load/analyze/validation workflow preserves existing MAC and Legendre APIs. Operator, stage, nonlinear MMS, steady infinite-modal spatial, adaptive and persistence seams are validated separately. See `docs/fourier.md`; no periodic MAC comparison baseline or long-time turbulence claim is included.
+2026-10-04 introduced the original doubly periodic Fourier–Leray model under
+`solver/fourier/` with the four SDIRK/mr-ccSAV methods and I/PI drivers.
+Its `experiments/periodic_ns` workflow preserved the MAC and Legendre APIs.
+Operator, stage, nonlinear MMS, steady infinite-modal spatial, adaptive and
+persistence tests have distinct scopes. See [the current transverse representation](fourier.md).
+The original study made no periodic MAC comparison or long-time turbulence claim.
 
 2026-11-02 授权范围补充：Hele-Shaw可显式启用energy_stable_pressure入口，方向性动能牵引及SAV边界功采用相同transport；原natural默认及旧运行身份保留。可显式配置velocity_limit/scalar_limit作运行资格终止，不作状态裁剪。独立inlet_recovery从零初值先检查T=1.1，再从零运行Re_D=10000至T=20，生产使用既有backflow_damped出口。时间格式、线性系统及完整残差规则不改。
 

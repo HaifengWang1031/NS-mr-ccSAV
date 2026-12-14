@@ -13,9 +13,10 @@ from ..model import SolveResult
 from ..momentum import Momentum
 from ._mhd_kernels import (divergence, linear_combination, linear_combination_parallel,
                            linear_residual_squares, linear_residual_squares_parallel,
-                           physical_absmax_parallel, products, products_parallel, projected_flux,
-                           projected_flux_parallel, shifted_column, shifted_column_parallel, weighted_pair,
+                           physical_absmax_parallel, products, products_parallel, transverse_flux,
+                           transverse_flux_parallel, shifted_column, shifted_column_parallel, weighted_pair,
                            weighted_pair_parallel, weighted_response_pairs, weighted_response_pairs_parallel)
+from .solenoidal import SolenoidalBasis
 from .space import ComplexArray, FourierSpace, RealArray
 
 
@@ -49,13 +50,14 @@ class MHDResponse:
 
 
 class FourierMHD:
-    """Paired (u, B) coefficients in (2, 2, ny, nx//2+1) order."""
+    """Paired (u, B) transverse coefficients in (2, 1, ny, nx//2+1) order."""
 
     def __init__(self, space: FourierSpace, nu: float, eta: float, *,
                  tolerance: float = 1e-10) -> None:
         if not np.isfinite([nu, eta, tolerance]).all() or min(nu, eta, tolerance) <= 0:
             raise ValueError('MHD diffusivities and tolerance must be finite and positive')
         self.space = space
+        self.basis = SolenoidalBasis(space)
         self.nu = nu
         self.eta = eta
         self.tolerance = tolerance
@@ -65,7 +67,7 @@ class FourierMHD:
         # The shared schemes multiply apply_K by model.nu.
         self._k = np.stack((space.k2, (eta/nu)*space.k2))[:, None]
         self._last_shift: tuple[float, float, RealArray, RealArray, bool] | None = None
-        self._zero = np.zeros((2, 2, *space.spectral_shape), dtype=complex)
+        self._zero = np.zeros((2, *self.basis.shape), dtype=complex)
         self._zero.flags.writeable = False
         self.force: Callable[[float], ComplexArray] = self._evaluate_force
         self._constant_force: ComplexArray | None = None
@@ -83,14 +85,21 @@ class FourierMHD:
 
     def vector(self, state: MHDState) -> ComplexArray:
         values = np.stack((np.stack((state.u, state.v)), state.magnetic))
-        return self.space.to_spectral(values)
+        return self.basis.compress(self.space.to_spectral(values), tolerance=self.tolerance)
 
     def state(self, t: float, velocity: ComplexArray, r: float = 0.) -> MHDState:
-        fields = self.space.to_physical(velocity)
+        # Accept existing vector-valued initial data at this boundary only.
+        if velocity.shape == (2, 2, *self.space.spectral_shape):
+            velocity = self.basis.compress(velocity, tolerance=self.tolerance)
+        if velocity.shape != self._zero.shape:
+            raise ValueError('Expected both MHD fields')
+        fields = self.space._to_physical(self.basis.expand(velocity), overwrite=True)
         return MHDState(t, fields[0, 0], fields[0, 1], r, magnetic=fields[1])
 
     def combine(self, *terms: tuple[float, ComplexArray]) -> ComplexArray:
         coefficient, first = terms[0]
+        if any(z.shape != first.shape for _, z in terms[1:]):
+            raise ValueError('Cannot combine different Fourier layouts')
         rest = [(c, v) for c, v in terms[1:] if v is not self._zero or not np.isfinite(c)]
         if (rest and first.dtype == np.complex128 and first.flags.c_contiguous
                 and all(v.dtype == first.dtype and v.shape == first.shape
@@ -99,7 +108,7 @@ class FourierMHD:
             next_scale, second = rest[0]
             remaining = rest[1:]
             kernel = (linear_combination_parallel
-                      if (first.size >= 4*_PARALLEL_SPECTRAL_CELLS
+                      if (first.size >= 2*_PARALLEL_SPECTRAL_CELLS
                           and len(remaining) <= config.PARFOR_MAX_TUPLE_SIZE  # type: ignore[attr-defined]
                           and self._use_parallel())
                       else linear_combination)
@@ -118,14 +127,17 @@ class FourierMHD:
         return self._zero
 
     def apply_D(self, velocity: ComplexArray) -> ComplexArray:
-        if velocity.shape == self._zero.shape:
-            result = pyfftw.empty_aligned((2, *self.space.spectral_shape), dtype=np.complex128)
-            divergence(velocity, self.space.kx, self.space.ky, result)
-            return result
-        return self.space.divergence(velocity)
+        if velocity.shape != self._zero.shape:
+            raise ValueError('Expected paired MHD coordinates')
+        s = self.space
+        result = pyfftw.empty_aligned((2, *s.spectral_shape), dtype=np.complex128)
+        divergence(velocity, s.kx, s.ky, self.basis.ex, self.basis.ey, result)
+        return result
 
     def inner(self, left: ComplexArray, right: ComplexArray) -> float:
         s = self.space
+        if left.shape != right.shape:
+            raise ValueError("Cannot pair different Fourier layouts")
         if (left.shape == right.shape and left.shape[-2:] == s.spectral_shape
                 and left.flags.c_contiguous and right.flags.c_contiguous):
             ny, nk = s.spectral_shape
@@ -172,12 +184,12 @@ class FourierMHD:
         if velocity.shape != self._zero.shape:
             raise ValueError('Expected both MHD Fourier vector fields')
         parallel = self._use_parallel()
-        physical = s.to_physical(velocity)
+        physical = s._to_physical(self.basis.expand(velocity), overwrite=True)
         flux_samples = pyfftw.empty_aligned((3, *s.shape), dtype=np.float64)
         make_flux = products_parallel if parallel else products
-        project = projected_flux_parallel if parallel else projected_flux
+        project = transverse_flux_parallel if parallel else transverse_flux
         make_flux(physical, flux_samples)
-        return project(s._forward(flux_samples, normalize=False), s.kx, s.ky, s.inverse_k2,
+        return project(s._forward(flux_samples, normalize=False), s.kx, s.ky, self.basis.inverse_norm,
                        s.mask, 1./(s.nx*s.ny))
 
     def nonlinear_with_lifting(self, velocity: ComplexArray) -> tuple[ComplexArray, float]:
@@ -192,7 +204,7 @@ class FourierMHD:
         if cached is not None and mass == cached[0] and viscosity == cached[1]:
             return cached[2], cached[3], cached[4]
         if not np.isfinite([mass, viscosity]).all() or mass <= 0 or viscosity < 0:
-            raise ValueError('Projected MHD requires positive mass and nonnegative diffusion')
+            raise ValueError('MHD requires positive mass and nonnegative diffusion')
         diagonal = mass+viscosity*self._k
         with np.errstate(over='ignore'):
             inverse = np.reciprocal(diagonal[:, 0])
@@ -210,21 +222,23 @@ class FourierMHD:
         solutions = []
         limits = np.finfo(float)
         for i, rhs in enumerate(columns):
+            rhs = np.asarray(rhs, dtype=np.complex128)
             if rhs.shape != self._zero.shape:
                 raise ValueError('Expected both MHD Fourier vector fields')
             # The fused sweep checks finiteness and the retained band, not the
             # conjugate pairing of the self-conjugate Fourier columns.
             fused_check = safe_inverse and rhs.dtype == np.complex128 and rhs.flags.c_contiguous
             if not fused_check:
-                for block in rhs:
-                    s.check_velocity(block)
+                self.basis.check(rhs)
             if safe_inverse:
                 kernel = shifted_column_parallel if fused_check and self._use_parallel() else shifted_column
-                velocity, rhs2, defect2, recheck = kernel(rhs, diagonal[:, 0], inverse, s.kx, s.ky, s.mask, div[i])
+                velocity, rhs2, defect2, recheck = kernel(
+                    rhs, diagonal[:, 0], inverse, s.kx, s.ky, self.basis.ex, self.basis.ey, s.mask, div[i])
                 if fused_check:
-                    validate = s.check_velocity if recheck else s._check_real_velocity
-                    for block in rhs:
-                        validate(block)
+                    if recheck:
+                        self.basis.check(rhs)
+                    else:
+                        self.basis._check_real(rhs)
             else:
                 velocity = rhs/diagonal
                 div[i] = self.apply_D(velocity)
@@ -243,13 +257,36 @@ class FourierMHD:
             physical = float(np.max(maxima))
             self._check_divergence(physical, velocity)
             if not np.isfinite(residual) or residual > self.tolerance:
-                raise RuntimeError(f'Fourier MHD projected stage residual check failed: {residual}')
+                raise RuntimeError(f'Fourier MHD stage residual check failed: {residual}')
             responses.append(MHDResponse(velocity, self._no_pressure, residual, physical))
         return responses
 
     def solve_columns(self, columns: Sequence[ComplexArray], *, mass: float,
                       viscosity: float) -> list[SolveResult]:
         return list(self._solve_responses(columns, mass, viscosity))
+
+    def solve_vector_columns(self, columns: Sequence[ComplexArray], *, mass: float,
+                             viscosity: float) -> list[MHDResponse]:
+        """Check unprojected Cartesian loads, including any longitudinal error.
+
+        This diagnostic deliberately does not discard a small divergence by
+        encoding the input. The integrator uses solve_columns exclusively.
+        """
+        diagonal, _, _ = self._shift(mass, viscosity)
+        results = []
+        for rhs in columns:
+            if rhs.shape != (2, 2, *self.space.spectral_shape):
+                raise ValueError('Expected both Cartesian MHD fields')
+            for block in rhs:
+                self.space.check_velocity(block)
+            value = rhs/diagonal
+            div = float(np.max(self._physical_maxima(self.space.divergence(value))))
+            self._check_divergence(div, value)
+            residual = self.max_abs(diagonal*value-rhs)/(1+self.max_abs(rhs))
+            if not np.isfinite(residual) or residual > self.tolerance:
+                raise RuntimeError(f'Fourier MHD stage residual check failed: {residual}')
+            results.append(MHDResponse(value, self._no_pressure, residual, div))
+        return results
 
     def stage(self, pressure: ComplexArray, residual: float, divergence_inf: float,
               r: float = 0., candidates: Sequence[float] = (),
@@ -312,8 +349,8 @@ class _MHDMomentum(Momentum):
                for z in (velocity, rhs, convection)):
             kernel = linear_residual_squares_parallel if model._use_parallel() else linear_residual_squares
             linear, d2, a2, b2 = kernel(
-                velocity.reshape(2, 2, -1), model._k.reshape(model._k.shape[0], -1), rhs.reshape(2, 2, -1),
-                convection.reshape(2, 2, -1), shift, response, keep_linear,
+                velocity.reshape(2, 1, -1), model._k.reshape(model._k.shape[0], -1), rhs.reshape(2, 1, -1),
+                convection.reshape(2, 1, -1), shift, response, keep_linear,
             )
             limits = np.finfo(float)
             if all(limits.tiny <= x <= limits.max for x in (d2, a2, b2)):

@@ -6,7 +6,7 @@
 
 ![双周期双剪切层的涡量演化。四幅图从左到右展示两条反向剪切层从轻微扰动发展成一对反向旋转的涡。](docs/assets/double-shear-layer.png)
 
-**双剪切层卷起** · Fourier–Leray，$160^2$ 网格，SDIRK3-mr-ccSAV。四幅图共用同一色标，暖色和冷色分别表示正、负涡量。
+**双剪切层卷起** · 双周期 Fourier，$160^2$ 网格，SDIRK3-mr-ccSAV。四幅图共用同一色标，暖色和冷色分别表示正、负涡量。
 
 <details>
 <summary>复现图中的四个涡量场</summary>
@@ -30,7 +30,7 @@ result = integrate(model, make_scheme("sdirk3_mrsav"), initial,
 assert result.status == "complete", result.error
 
 for state in result.snapshots:
-    u_hat, v_hat = model.vector(state)
+    u_hat, v_hat = model.basis.expand(model.vector(state))
     omega = s.to_physical(1j * (s.kx * v_hat - s.ky * u_hat))
     print(f"t = {state.t:.1f}   max |omega| = {np.abs(omega).max():.3f}")
 PY
@@ -79,7 +79,7 @@ PY
 本机一次运行的输出如下，浮点末位会随平台变化。
 
 ```text
-t = 0.50   max error = 3.52e-10   max div = 1.65e-15
+t = 0.50   max error = 3.52e-10   max div = 5.90e-32
 ```
 
 `max error` 是各网格点速度误差的欧氏长度最大值，`max div` 是物理散度的最大绝对值。把 `sdirk3_mrsav` 换为 `sdirk3`，即可在同一网格和步长下对照普通三阶格式。
@@ -93,10 +93,12 @@ t = 0.50   max error = 3.52e-10   max div = 1.65e-15
 | 矩形，无滑移壁 | [MAC 交错网格](docs/numerics.md) | 稀疏直接法、张量 Schur-CG、壁面约化 | `CudaMAC` |
 | 矩形，齐次壁或固定边界提升 | [混合 Legendre](docs/spectral.md) | 稀疏直接法、广义特征分解与 Schur-CG | `CudaSpectral` |
 | 矩形，齐次壁或固定光滑多项式顶盖 | [逐点无散 Legendre](docs/solenoidal.md) | 旋度基约化，直接法或 Woodbury 边界修正 | `CudaSolenoidalSpectral` |
-| 双周期矩形 | [Fourier–Leray](docs/fourier.md) | 按波数求解，严格 $2/3$ 去混叠 | `CudaFourier` |
+| 双周期矩形 | [单复系数无散 Fourier](docs/fourier.md) | 逐模态对角求解，严格 $2/3$ 去混叠 | `CudaFourier` |
 | 流向周期，上下无滑移 | [Channel MAC](docs/channel.md) | 稀疏直接法、流向 FFT 与法向带状 LU | 仅 CPU |
 | 流向周期，静止平壁给定余弦法向磁场 | [双强无散通道 MHD](docs/fourier-legendre-mhd.md) | Fourier–Legendre 分模态对角缩放 | `CudaFourierLegendreMHD` |
 | 三角网格，含复杂边界 | [Taylor–Hood 有限元](docs/fem.md) | 一致质量 P2/P1，直接法或[迭代后端](docs/fem-multigrid.md) | `CudaFEM`，限齐次无滑移封闭域 |
+
+**双周期 Fourier 怎样保证无散？** 每个非零波数只沿垂直于波矢的方向展开。NS 的速度、MHD 的速度和磁场各用一个复系数，零模分别保存两个实均值。CPU 和 CUDA 共用这一约定。读取 CPU 状态时，`state.u`、`state.v` 仍是实数网格值。若要分别读取两个分量的谱系数，用 `model.basis.expand(model.vector(state))`。
 
 **怎样选择两种 Legendre 方法？** 混合法在压力测试空间中满足弱不可压约束。若要求离散速度多项式的散度逐点为零，选 `SolenoidalModel`。它用旋度基构造速度，再恢复阶段压力。切换模型时应[重新投影初值](docs/solenoidal.md#从现有求解器开始)。恒速顶盖的角点跳跃超出当前光滑顶盖的适用范围。
 
@@ -166,6 +168,8 @@ PY
 </details>
 
 ## 性能对照
+
+双周期 Fourier 的[新旧版本对照](docs/validation.md#fourier-single)分别列出固定步和 PI 自适应验证。可用[固定步基准](tools/benchmark_fourier.py)生成运行记录，再用[只读报告](tools/report_fourier.py)配对核验。
 
 **频繁换步长时，Woodbury 能节省多少时间？** 逐点无散 Legendre 默认用稀疏直接法。设置 `linear_solver="woodbury"` 后，一维特征基跨步复用。新移位仍需更新边界小系统。
 

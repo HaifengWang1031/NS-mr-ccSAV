@@ -6,6 +6,7 @@ implicit solve reduces to curl coordinates. The stage equations are unchanged.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -15,14 +16,37 @@ from ..model import SolveResult
 from ..momentum import Momentum
 from .assembly import Array, Space
 from .model import SpectralSolution, _LegendreFields
-from .quadrature import QuadratureCache
+from .quadrature import QuadratureCache, QuadraturePlan
 from .solenoidal import SolenoidalStokes
+from .solenoidal_lifting import SolenoidalLid
 from .solenoidal_pressure import PressureRecovery
 
-if TYPE_CHECKING:
-    from .solenoidal_lifting import SolenoidalLid
-
 Field = Callable[[Array, Array], Array]
+
+
+@dataclass(frozen=True)
+class _LidFlux:
+    """Fixed self-advection and weighted derivatives for the lifting work."""
+
+    plan: QuadraturePlan
+    u: Array
+    v: Array
+    xx: Array
+    xy: Array
+    yy: Array
+    self_advection: Array
+
+    @classmethod
+    def build(cls, plan: QuadraturePlan, lid: SolenoidalLid) -> _LidFlux:
+        u, v = lid.velocity(plan.x, plan.y)
+        ux, uy, vx, vy = lid.derivatives(plan.x, plan.y)
+        # Only the stationary stress has a nonzero tangential trace. Keep the
+        # original skew projection for it to limit high-mode cancellation.
+        uv = u*v
+        nx = plan._riesz_skew(u*ux+v*uy, u*u, uv)
+        ny = plan._riesz_skew(u*vx+v*vy, uv, v*v)
+        return cls(plan, u, v, plan.weight*ux, plan.weight*(uy+vx), plan.weight*vy,
+                   np.concatenate((nx.ravel(), ny.ravel())))
 
 
 class _ProjectedMomentum(Momentum):
@@ -48,18 +72,48 @@ class SolenoidalModel(_LegendreFields):
                  tolerance: float = 1e-10, cache_size: int = 4, dealias: int = 8,
                  lifting: SolenoidalLid | None = None, recover_pressure: bool = True,
                  linear_solver: str = 'direct') -> None:
-        if lifting is not None:
-            from .solenoidal_lifting import SolenoidalLid
-            if not isinstance(lifting, SolenoidalLid) or lifting.space != space:
-                raise ValueError('Expected a SolenoidalLid on the same space')
+        if lifting is not None and (not isinstance(lifting, SolenoidalLid) or lifting.space != space):
+            raise ValueError('Expected a SolenoidalLid on the same space')
         super().__init__(space, nu, force=force, dealias=dealias, lifting=lifting)
         self.stokes = SolenoidalStokes(space, tolerance=tolerance, cache_size=cache_size,
                                       linear_solver=linear_solver)
         self.linear_solver = linear_solver
         self.mass, self.stiffness = self.stokes.mass, self.stokes.stiffness
         self._quadrature = QuadratureCache(space)
+        self._flux_lid: _LidFlux | None = None
         self._pressure = PressureRecovery(space) if recover_pressure else None
         self.pressure_space = Space(space.size+2, space.lx, space.ly)
+
+    def nonlinear_with_lifting(self, velocity: Array) -> tuple[Array, float]:
+        """Conservative form on the curl space, retaining both momentum loads.
+
+        The total velocity is solenoidal and tangent to the walls. Integration
+        by parts therefore also holds for the nonzero trace of the lid test.
+        """
+        if type(self.space) is not Space or (self.lifting is not None and type(self.lifting) is not SolenoidalLid):
+            return super().nonlinear_with_lifting(velocity)
+        plan = self._quadrature.get(self.quadrature_extra)
+        cu, cv = np.asarray(velocity).reshape(2, self.space.size, self.space.size)
+        u, v = plan.convection_values(cu), plan.convection_values(cv)
+        if self.lifting is None:
+            lid = None
+            uu, uv, vv = u*u, u*v, v*v
+            work = 0.
+        else:
+            if self._flux_lid is None or self._flux_lid.plan is not plan:
+                self._flux_lid = _LidFlux.build(plan, self.lifting)
+            lid = self._flux_lid
+            # T(U) - T(g) without subtracting nearly equal products. The
+            # stationary self-advection has zero work against g by skewness.
+            uu, vv = u*(u+2*lid.u), v*(v+2*lid.v)
+            uv = u*(v+lid.v) + v*lid.u
+            work = -float(np.sum(uu*lid.xx + uv*lid.xy + vv*lid.yy))
+        nx = plan.flux_divergence(uu, uv)
+        ny = plan.flux_divergence(uv, vv)
+        result = np.concatenate((nx.ravel(), ny.ravel()))
+        if lid is not None:
+            result += lid.self_advection
+        return result, work
 
     def project_velocity(self, u: Field, v: Field, extra: int = 8) -> Array:
         """Project a total velocity after subtracting the lid. Force components use project."""
@@ -162,6 +216,7 @@ class SolenoidalModel(_LegendreFields):
 
     def close(self) -> None:
         self.stokes.close()
+        self._flux_lid = None
         super().close()
 
 

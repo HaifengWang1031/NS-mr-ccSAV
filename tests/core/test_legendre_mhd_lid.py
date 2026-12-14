@@ -8,6 +8,7 @@ from solver.integrate import integrate
 from solver.schemes.sdirk3 import SDIRK3
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 from solver.spectral.assembly import Array, Space
+from solver.spectral.mhd import LegendreMHD
 from solver.spectral.mhd_lid import LegendreMHDLid
 from solver.spectral.solenoidal_lifting import SolenoidalLid
 
@@ -15,6 +16,40 @@ from solver.spectral.solenoidal_lifting import SolenoidalLid
 SPACE = Space(8, 1.5, .9)
 NU, ETA, B0 = .02, .1, .125
 Steady = tuple[LegendreMHDLid, Array, tuple[Array, ...]]
+
+
+@pytest.mark.parametrize('moving', [False, True])
+def test_high_modes_match_the_full_rotational_load_and_wall_power(moving: bool) -> None:
+    """Independent dense quadrature keeps gradient rows as well as solenoidal ones."""
+    space = Space(17, 1.5, .9)
+    model = (LegendreMHDLid(space, NU, ETA, vertical_field=-B0) if moving
+             else LegendreMHD(space, NU, ETA))
+    rng = np.random.default_rng(1206)
+    uv = model.stokes.Z @ rng.normal(size=model.stokes.Z.shape[1])
+    z = np.concatenate((.02*uv, .001*rng.normal(size=model.modes)))
+    x, wx, y, wy = space.nodes(extra=space.size+5)
+    u, v, bx, by, omega, j = model.evaluate(model.state(0., z), x, y)
+    w = np.outer(wx, wy)
+    fx, fy, emf = w*(j*by-omega*v), w*(omega*u-j*bx), w*(u*by-v*bx)
+    px, py = space.velocity_values(x, y)
+    basis = np.eye(space.size+2, space.size) - np.eye(space.size+2, space.size, k=-2)
+
+    def second(nodes: Array, length: float) -> Array:
+        derivative = np.polynomial.legendre.legder(basis, 2, scl=2/length)
+        return np.polynomial.legendre.legval(2*nodes/length-1, derivative)
+
+    expected = np.stack((px @ fx @ py.T, px @ fy @ py.T,
+                         second(x, space.lx) @ emf @ py.T + px @ emf @ second(y, space.ly).T))
+    load, work = model.nonlinear_with_lifting(z)
+    np.testing.assert_allclose(load, expected.ravel(), atol=2.e-12, rtol=2.e-12)
+    np.testing.assert_allclose(model.nonlinear(z), load, atol=1.e-14, rtol=0.)
+    if isinstance(model, LegendreMHDLid):
+        gu, gv = model.lid.velocity(x, y)
+        power = np.sum(gu.T*fx + gv.T*fy)
+        assert abs(power) > 1.e-5
+        assert work == pytest.approx(power, abs=2.e-13, rel=0.)
+    assert abs(z @ load + work) < 2.e-13
+    model.close()
 
 
 @pytest.fixture(scope='module')

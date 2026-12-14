@@ -187,6 +187,35 @@ def test_odd_batch_exact_shift_reuse_and_state_validation(cuda):
     assert gpu.performance_metrics() == {'stokes_factorizations': 2, 'stokes_solves': 6}
 
 
+def test_flux_replay_retains_both_load_and_lid_work_across_streams(cuda_modules):
+    cp, create = cuda_modules
+    space = Space(15, 1.5, .75)
+    lid = SolenoidalLid(space)
+    cpu = SolenoidalModel(space, .05, lifting=lid)
+    gpu = create(space, .05, lifting=lid, linear_solver='woodbury')
+    streams = [cp.cuda.Stream(non_blocking=True) for _ in range(2)]
+    rng = np.random.default_rng(873)
+    inputs = [.02*(cpu.stokes.Z @ rng.normal(size=13**2)) for _ in range(4)]
+    fields = [cp.asarray(velocity) for velocity in inputs]
+    cp.cuda.get_current_stream().synchronize()
+    results = []
+    try:
+        for i, field in enumerate(fields):
+            with streams[i % 2]:
+                results.append(gpu._quadrature.nonlinear(field))
+            cp.get_default_memory_pool().free_all_blocks()
+        for stream in streams:
+            stream.synchronize()
+        for velocity, (load, work) in zip(inputs, results, strict=True):
+            expected, power = cpu.nonlinear_with_lifting(velocity)
+            np.testing.assert_allclose(load.get(), expected, atol=2.e-11, rtol=0.)
+            assert float(work) == pytest.approx(power, abs=2.e-13, rel=0.)
+    finally:
+        gpu.close()
+    with pytest.raises(RuntimeError, match='closed'):
+        gpu._quadrature.nonlinear(fields[0])
+
+
 def test_woodbury_replay_keeps_results_across_shift_batch_and_stream_changes(cuda_modules):
     cp, model = cuda_modules
     space = Space(15, 1.5, .75)

@@ -12,6 +12,7 @@
 | `mac_restart_report.py` | MAC 续算只读核验 | 仅依赖 CPU 环境，显式指定运行编号，输出独立报告 |
 | `benchmark_cuda_fem.py` | Taylor–Hood 整步计算与计时 | 单线程 CPU 与单卡 CUDA 匹配网格、载荷、初态和步长，保留各轮计时和误差 |
 | `benchmark_solenoidal.py` | [Legendre 强弱无散比较](../docs/solenoidal.md) | 单次显式运行编号，记录解析误差、散度、阶段残差和原始计时 |
+| `benchmark_spectral_flux.py`、`report_spectral_flux.py` | [强无散通量对照](#spectral-flux) | 对照 CPU 或 CUDA 同一后端的两份源码，分别记录对流与完整步耗时 |
 | `compare_channel_mhd.py` | [通道 MHD](../docs/fourier-legendre-mhd.md) 固定步对照 | 谱总场投到 MAC 面，记录两场相对差 |
 | `fourier_legendre.py` | 通道谱 MHD 三阶 SAV | 计算 CPU/CUDA 计时、同终点 PI 对照或共同初态的分窗重放 |
 | `channel_flux.py`、`channel_branch.py` | Bandaru 普通 SDIRK3 | 磁通排斥启动或逐点继承物理场的单向扫描 |
@@ -35,6 +36,28 @@ uv run --locked python -m postprocess.snapshots --run /path/to/run --fields spee
 原 `python tools/plot_speed_snapshots.py ...` 参数和 `report` 导入保留；实现、支持的保存
 布局和来源契约见 [postprocess](../postprocess/README.md)。表中末五个脚本依赖本地实验，
 仅在本机保留。备份范围见[本地化说明](../docs/core-localization-plan.md)。
+
+<a id="spectral-flux"></a>
+## 强无散对流与完整步计时
+
+把相同版本的基准脚本放在两个检出目录的 `tools/` 下。在各目录运行一次，分别将
+`--run-id` 设为 `before` 和 `after`。计算覆盖双周期 NS、MHD 以及矩形 NS、MHD 的静壁与光滑顶盖。
+
+```sh
+uv run --locked python -m tools.benchmark_spectral_flux --backend cpu --run-id before \
+    --fourier-sizes 256 512 --legendre-sizes 64 128 256 --repeat 7 --steps 4 --calls 24
+```
+
+实卡用已安装 `gpu-fem` 的 Python 和 `--backend cuda`，两端使用相同设备和运行参数。
+每轮单独计时非线性及从相同初态开始的完整积分，首轮预热剔除。把两个运行目录放在
+同一 `runs/spectral_flux/` 下，再执行只读分析。
+
+```sh
+uv run --locked python -m tools.report_spectral_flux --before before --after after --report-id pair
+```
+
+结果写入 `reports/spectral_flux/pair/comparison.json`。核验内容、限制与实测结果见
+[验证记录](../docs/validation.md#spectral-flux)。
 
 ## CUDA FEM
 

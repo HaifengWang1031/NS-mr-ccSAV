@@ -16,12 +16,26 @@ from ._folded import Axis, Values
 if TYPE_CHECKING:
     from solver.spectral.assembly import Space
     from solver.spectral.lifting import LidLifting
+    from ._woodbury_cuda import FluxExecution
 
 _FOLD_MIN_SIZE = 384
+# The two-field flux graph stays faster than folded derivative sampling
+# through 512 modes on the measured H100. Keep the existing large-grid path.
+_SOLENOIDAL_FOLD_MIN_SIZE = 640
 
 
 _SAMPLES = 'float64 u, float64 v, float64 ux, float64 uy, float64 vx, float64 vy'
 _LID = 'float64 gu, float64 gx, float64 gy, float64 gv, float64 hx, float64 hy'
+_FLUX = cp.ElementwiseKernel(
+    'float64 u, float64 v, float64 gu, float64 gv', 'float64 uu, float64 uv, float64 vv',
+    '''uu = u*(u+2.*gu); uv = u*(v+gv)+v*gu; vv = v*(v+2.*gv);''',
+    'legendre_solenoidal_flux',
+)
+_FLUX_WORK = cp.ElementwiseKernel(
+    'float64 uu, float64 uv, float64 vv, float64 gx, float64 gy, float64 hx, float64 w',
+    'float64 out', 'out = w*((vv-uu)*gx - uv*(gy+hx));',
+    'legendre_solenoidal_flux_work',
+)
 _STRONG_PRODUCTS = cp.ElementwiseKernel(
     _SAMPLES, 'float64 nx, float64 ny',
     '''const double half_div = .5 * (ux + vy);
@@ -93,7 +107,8 @@ class Quadrature:
     Dense samples use [x, y]; folded sampling contracts y first and uses [y, x].
     """
 
-    def __init__(self, space: Space, extra: int, lifting: LidLifting | SolenoidalLid | None) -> None:
+    def __init__(self, space: Space, extra: int, lifting: LidLifting | SolenoidalLid | None,
+                 *, solenoidal: bool = False) -> None:
         self._size = space.size
         x, wx, y, wy = space.nodes(extra=extra)
         vx, vy = space.velocity_values(x, y)
@@ -127,23 +142,40 @@ class Quadrature:
 
         # Absorb the exact 1D mass inverses into the fixed projection factors.
         # Only use the integration-by-parts reduction at exact Gauss order.
-        strong = lifting is None and 2*x.size - 1 >= 3*(space.size + 1)
+        exact = 2*x.size - 1 >= 3*(space.size + 1)
+        fold_min = _SOLENOIDAL_FOLD_MIN_SIZE if solenoidal else _FOLD_MIN_SIZE
+        folded = exact and lifting is None and space.size >= fold_min
+        use_flux = solenoidal and exact and not folded
+        pointwise = exact and lifting is None and not use_flux
         mass = TensorMass(space)
-        scale = 1. if strong else .5  # All terms in the weak skew form carry this factor.
+        scale = 1. if pointwise or use_flux else .5
         rx = cho_solve_banded((mass.x, True), vx * (scale * wx))
         ry = cho_solve_banded((mass.y, True), vy * wy)
         self._folded: tuple[Axis, Axis] | None = None
         self._dense: tuple[cp.ndarray, ...] | None = None
-        if strong and space.size >= _FOLD_MIN_SIZE:
+        if folded:
             self._folded = Axis(vx, dx, rx), Axis(vy, dy, ry)
         else:
             self._dense = tuple(cp.asarray(a) for a in (vx, vy, dx, dy, rx, ry))
         self._derivative_riesz: tuple[cp.ndarray, cp.ndarray] | None = None
-        if not strong:
+        if not pointwise:
             self._derivative_riesz = (
                 cp.asarray(cho_solve_banded((mass.x, True), dx * (scale * wx))),
                 cp.asarray(cho_solve_banded((mass.y, True), dy * wy)),
             )
+        self._self_advection: cp.ndarray | None = None
+        self._flux: FluxExecution | None = None
+        if use_flux:
+            from ._woodbury_cuda import FluxExecution
+
+            if self._lid is not None:
+                # Keep the original skew projection for the nonzero wall trace.
+                # The curl-space Riesz matrices have unit scale on both axes.
+                u, ux, uy, v, vx, vy = self._lid
+                adv = cp.stack((u*ux+v*uy, u*vx+v*vy))
+                stress = cp.stack((u*u, u*v, v*v))
+                self._self_advection = .5*self._skew_projection(adv, stress)
+            self._flux = FluxExecution(2*self._size**2)
 
     def _sample(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
         assert self._dense is not None
@@ -153,8 +185,34 @@ class Quadrature:
         left_dx = dx.T @ coefficients
         return left @ y, left_dx @ y, left @ dy
 
+    def _flux_divergence(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
+        """Two velocity samples and both Cartesian Riesz loads for the curl space."""
+        assert self._dense is not None and self._derivative_riesz is not None and self._flux is not None
+        x, y, _, _, rx, ry = self._dense
+        dx, dy = self._derivative_riesz
+        mm = self._flux.matmul
+        cu, cv = velocity.reshape(2, self._size, self._size)
+        u, v = mm(mm(x.T, cu), y), mm(mm(x.T, cv), y)
+        lid = self._lid
+        gu, gv = (0., 0.) if lid is None else (lid[0], lid[3])
+        uu, uv, vv = _FLUX(u, v, gu, gv)
+        # The lid is a curl, so its vertical derivative equals -gx.
+        work = 0. if lid is None else cp.sum(_FLUX_WORK(uu, uv, vv, lid[1], lid[2], lid[4], self._weight))
+        nx = mm(dx, mm(uu, ry.T)) + mm(rx, mm(uv, dy.T))
+        ny = mm(dx, mm(uv, ry.T)) + mm(rx, mm(vv, dy.T))
+        # Integrate the variable stress by parts. Its wall trace vanishes.
+        variable = cp.stack((nx, ny)).ravel()
+        fixed = self._self_advection
+        return (-variable if fixed is None else fixed-variable), work
+
+    def close(self) -> None:
+        if self._flux is not None:
+            self._flux.close()
+
     def nonlinear(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
         """Riesz convection and, for a fixed lid, its contribution to skew work."""
+        if self._flux is not None:
+            return self._flux.run(self._flux_divergence, velocity)
         if self._folded is not None:
             x, y = self._folded
             c = velocity.reshape(2, self._size, self._size)
@@ -180,12 +238,17 @@ class Quadrature:
         _WEAK_PRODUCTS(*samples, *lid, advection[0], advection[1], flux[0], flux[1], flux[2])
         work = 0. if self._lid is None else _LID_WORK(*samples[:2], advection[0], advection[1], *self._lid,
                                                     self._weight)
+        return self._skew_projection(advection, flux), work
+
+    def _skew_projection(self, advection: cp.ndarray, flux: cp.ndarray) -> cp.ndarray:
+        assert self._dense is not None and self._derivative_riesz is not None
+        _, _, _, _, rx, ry = self._dense
         rx_dx, ry_dy = self._derivative_riesz
         right = advection @ ry.T
         right -= flux[1:] @ ry_dy.T
         coefficients = rx @ right
         coefficients -= rx_dx @ (flux[:2] @ ry.T)
-        return coefficients.reshape(-1), work
+        return coefficients.reshape(-1)
 
     def divergence_inf(self, velocity: cp.ndarray, *, with_boundary_data: bool = True) -> cp.ndarray:
         """Maximum physical divergence on the Gauss grid, without sampling unused derivatives."""

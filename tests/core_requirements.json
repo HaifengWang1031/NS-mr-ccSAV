@@ -11,6 +11,12 @@
     "tests/core/test_solenoidal_evolution.py::test_nonlinear_manufactured_velocity_is_third_order_in_time",
     "tests/core/test_solenoidal_lifting.py::test_manufactured_stokes_and_nonlinear_work_of_the_total_field"
   ],
+  "single-coordinate periodic Fourier": [
+    "tests/core/test_fourier_solenoidal.py::test_highest_retained_waves_agree_with_projection_and_cancel_off_grid",
+    "tests/core/test_fourier_solenoidal.py::test_batched_load_split_recovers_gradient_and_rejects_it_as_a_state",
+    "tests/core/test_fourier_stokes.py::test_pressure_gradient_is_part_of_the_full_stage_residual",
+    "tests/core/test_fourier_mhd.py::test_paired_coordinates_keep_four_means_and_distinct_diffusion_rates"
+  ],
   "pressure-free MHD scheme compatibility": [
     "tests/core/test_fourier_mhd.py::test_all_registered_schemes_preserve_the_pressure_free_mhd_rest_state"
   ],

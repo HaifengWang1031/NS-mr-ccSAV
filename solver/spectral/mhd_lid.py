@@ -8,7 +8,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from ._mhd_fields import rotation
+from ._mhd_fields import Axis, induction_load, project_fluxes, weighted_fluxes
 from .assembly import Array, Space
 from .mhd import LegendreMHD, LegendreMHDState, _WeakLoads
 from .solenoidal import _finite
@@ -33,13 +33,23 @@ def total_fields(fields: tuple[Array, ...], lift: tuple[Array, Array, Array],
     return u+lift[0], v+lift[1], bx, by+vertical_field, omega+lift[2], j
 
 
-def lifting_power(fields: tuple[Array, ...], lift: tuple[Array, Array, Array]) -> Array:
-    """Power density of rotation and Lorentz force against the velocity lift.
+def lid_strain(lid: SolenoidalLid, x: Array, y: Array) -> tuple[Array, Array]:
+    """Factors pairing the weighted stress entries with minus the lift gradient."""
+    ux, uy, vx, vy = lid.derivatives(x, y)
+    return np.ascontiguousarray((vy-ux).T), np.ascontiguousarray(-(uy+vx).T)
 
-    The uniform magnetic lift contributes no induction work since its curl is zero.
+
+def magnetic_traction(X: Axis, Y: Axis, weight: Array, horizontal: Array,
+                      normal: Array, shear: Array, background: float) -> Array:
+    """Coefficients of the top-wall work −B0 ∫ g Bx in the magnetic potential.
+
+    The uniform field contributes B0 (j, horizontal) in rotational form.
+    Subtract its volume stress work to obtain the boundary term with exactly
+    the same Gauss rule as induction, including for high-order modes.
     """
-    u, v, bx, by, omega, j = fields
-    return (-omega*v+j*by)*lift[0] + (omega*u-j*bx)*lift[1]
+    current = -induction_load(X, Y, weight*horizontal)
+    volume = -(X.grad.T @ (weight*normal) @ Y.val + X.val.T @ (weight*shear) @ Y.grad)
+    return (background*(current-volume)).ravel()
 
 
 class _LidLoads(_WeakLoads):
@@ -65,6 +75,9 @@ class LegendreMHDLid(LegendreMHD):
         super().__init__(space, nu, eta, force=force, linear_solver=linear_solver, tolerance=tolerance)
         self.lid, self.vertical_field = lid, float(vertical_field)
         self._lift = lid_fields(lid, self.x[:, 0], self.y[0, :])
+        self._strain = lid_strain(lid, self.x[:, 0], self.y[0, :])
+        self._traction = magnetic_traction(self.X, self.Y, self.weight, self._lift[0],
+                                           *self._strain, self.vertical_field)
         self._lid_diffusion = lid_diffusion(lid, nu)
 
     def stage_momentum(self) -> _LidLoads:
@@ -81,6 +94,8 @@ class LegendreMHDLid(LegendreMHD):
         return super().project(ux-self._lift[0], uy-self._lift[1], bx, by-self.vertical_field)
 
     def nonlinear_with_lifting(self, velocity: Array) -> tuple[Array, float]:
-        fields = self.sample(velocity)
-        work = lifting_power(fields, self._lift)
-        return rotation(self.X, self.Y, self.weight, fields), float(np.sum(self.weight*work))
+        normal, shear, emf = weighted_fluxes(velocity, self.X, self.Y, self.weight,
+                                             self._lift, self.vertical_field)
+        volume = np.sum(normal*self._strain[0] + shear*self._strain[1])
+        wall = self._traction @ velocity[2*self.modes:]
+        return project_fluxes(self.X, self.Y, normal, shear, emf), float(volume+wall)

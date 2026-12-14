@@ -14,7 +14,7 @@ import numpy as np
 from ..core import Stage
 from ..model import SolveResult
 from ..momentum import Momentum
-from ._mhd_fields import Axis, magnetic_divergence, reconstruct, rotation, weak_load
+from ._mhd_fields import Axis, magnetic_divergence, project_fluxes, reconstruct, weak_load, weighted_fluxes
 from .assembly import Array, Space
 from .magnetic import MagneticSolver
 from .model import SpectralSolution
@@ -148,10 +148,11 @@ class LegendreMHD:
         return self.solve(self.load(ux, uy, bx, by), mass=1., viscosity=0.).velocity
 
     def nonlinear(self, velocity: Array) -> Array:
-        return rotation(self.X, self.Y, self.weight, self.sample(velocity))
+        return self.nonlinear_with_lifting(velocity)[0]
 
     def nonlinear_with_lifting(self, velocity: Array) -> tuple[Array, float]:
-        return self.nonlinear(velocity), 0.
+        fluxes = weighted_fluxes(velocity, self.X, self.Y, self.weight)
+        return project_fluxes(self.X, self.Y, *fluxes), 0.
 
     @staticmethod
     def max_abs(field: Array) -> float:

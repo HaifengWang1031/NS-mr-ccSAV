@@ -47,7 +47,10 @@ def test_adaptive_rejection_and_independent_physical_norm(name, controller_type)
     options = dict(controller=c, snapshots=[0., .13, .3])
     first = integrate_adaptive(model, scheme(name), initial, .3, .25, on_accept=states.append, **options)
     # An independently evaluated physical norm must give the same decisions.
-    norm = lambda z: float(np.sqrt(model.space.area*np.mean(np.sum(model.space.to_physical(z)**2, axis=0))))
+    def norm(z):
+        samples = model.space.to_physical(model.basis.expand(z))
+        return float(np.sqrt(model.space.area*np.mean(np.sum(samples**2, axis=0))))
+
     second = integrate_adaptive(model, scheme(name), initial, .3, .25, error_norm=norm, **options)
     assert first.status == second.status == 'complete', first.error
     assert any(not a['accepted'] for a in first.attempts)
@@ -89,7 +92,9 @@ def test_infinite_modal_spatial_convergence_without_temporal_error():
         exact, force = smooth_stokes(s)
         model = FourierModel(s, 1.)
         solved = model.solve(s.to_spectral(force), mass=0., viscosity=1.)
-        difference = s.to_physical(solved.velocity)-exact
+        assert solved.velocity.shape == model.basis.shape
+        assert model.physical_divergence_inf(solved.velocity) < 1e-12
+        difference = s.to_physical(model.basis.expand(solved.velocity))-exact
         errors.append(np.sqrt(s.area*np.mean(np.sum(difference**2, axis=0))))
     assert errors[1] < errors[0]/50 and errors[2] < errors[1]/100, errors
 

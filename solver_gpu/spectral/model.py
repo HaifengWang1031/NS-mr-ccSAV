@@ -51,7 +51,8 @@ class _LegendreFields:
     _extra: str
 
     def __init__(self, space: Space, nu: float, *, force: Array | Callable[[float], Array | cp.ndarray] | None,
-                 dealias: int, lifting: LidLifting | SolenoidalLid | None, device: int) -> None:
+                 dealias: int, lifting: LidLifting | SolenoidalLid | None, device: int,
+                 solenoidal: bool = False) -> None:
         if not np.isfinite(nu) or nu <= 0:
             raise ValueError('nu must be positive and finite')
         if (type(space.size) is not int or space.size < 1 or not np.isfinite([space.lx, space.ly]).all()
@@ -87,7 +88,7 @@ class _LegendreFields:
             with self._device:
                 self._force = (self._field(force) if force is not None and not callable(force)
                                else cp.zeros(2*self.modes, dtype=cp.float64))
-                self._quadrature = Quadrature(space, self.quadrature_extra, lifting)
+                self._quadrature = Quadrature(space, self.quadrature_extra, lifting, solenoidal=solenoidal)
         except (ImportError, OSError) as exc:
             raise RuntimeError(f'{type(self).__name__} could not load the CUDA 12 runtime libraries') from exc
 
@@ -300,7 +301,7 @@ class CudaSolenoidalSpectral(_LegendreFields):
             raise ValueError('Expected a SolenoidalLid on the same space')
         if space.size < 3:
             raise ValueError('Expected at least 3 Legendre velocity modes per direction')
-        super().__init__(space, nu, force=force, dealias=dealias, lifting=lifting, device=device)
+        super().__init__(space, nu, force=force, dealias=dealias, lifting=lifting, device=device, solenoidal=True)
         self.pressure_space = Space(space.size+2, space.lx, space.ly)
         self._closed = False
         try:
@@ -337,7 +338,8 @@ class CudaSolenoidalSpectral(_LegendreFields):
         return dict(stokes_factorizations=system.factorizations, stokes_solves=system.solves)
 
     def close(self) -> None:
-        """Release the linear solver resources owned by this model."""
+        """Release the captured flux workspace and the linear solver."""
         with self._device:
+            self._quadrature.close()
             self._stokes.reduced.close()
         self._closed = True

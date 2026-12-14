@@ -4,9 +4,54 @@ from numpy.polynomial import Legendre, Polynomial
 import pytest
 import sympy as sy
 
+from solver.spectral import quadrature
 from solver.spectral.assembly import Space
 from solver.spectral.solenoidal_lifting import SolenoidalLid
 from solver.spectral.solenoidal_model import SolenoidalModel
+
+
+@pytest.mark.parametrize('n,with_lid,folded', [(9, False, False), (9, True, True), (10, False, True)])
+def test_flux_matches_overintegrated_advection_at_the_highest_modes(monkeypatch, n, with_lid, folded):
+    """Check all momentum rows, including the gradient part used for pressure."""
+    if folded:
+        monkeypatch.setattr(quadrature, '_SYMMETRIC_CONVECTION_MIN_SIZE', n)
+    space = Space(n, 1.5, .75)
+    lid = SolenoidalLid(space) if with_lid else None
+    model = SolenoidalModel(space, .1, lifting=lid, dealias=3)
+    velocity = model.stokes.Z @ np.random.default_rng(781).normal(size=(n-2)**2) * .02
+    # Differentiate the velocity on a denser grid, never the test functions.
+    ref = quadrature.QuadraturePlan.build(space, extra=2*n)
+    cu, cv = velocity.reshape(2, n, n)
+    u, ux, uy = ref.sample(cu)
+    v, vx, vy = ref.sample(cv)
+    if lid is not None:
+        gu, gv = lid.velocity(ref.x, ref.y)
+        gx, gy, hx, hy = lid.derivatives(ref.x, ref.y)
+        u, v = u+gu, v+gv
+        ux, uy, vx, vy = ux+gx, uy+gy, vx+hx, vy+hy
+    ax, ay = u*ux+v*uy, u*vx+v*vy
+    expected = np.stack([ref.project(ax), ref.project(ay)]).reshape(2, -1)
+    expected_work = float(np.sum(ref.weight*(ax*gu+ay*gv))) if lid is not None else 0.
+    actual, work = model.nonlinear_with_lifting(velocity)
+    np.testing.assert_allclose((model.mass @ actual.reshape(2, -1).T).T, expected, atol=2e-14, rtol=0)
+    assert abs(work-expected_work) < 2e-14
+    assert abs(model.inner(actual, velocity)+work) < 2e-14
+
+
+def test_fixed_lid_self_advection_preserves_the_high_order_skew_projection():
+    """A tangential trace can amplify quadrature roundoff in the Riesz coefficients."""
+    space = Space(256)
+    lid = SolenoidalLid(space)
+    model = SolenoidalModel(space, .01, lifting=lid, recover_pressure=False)
+    velocity = model.stokes.Z[:, 0].toarray().ravel() * .2
+    plan = model._quadrature.get(model.quadrature_extra)
+    u, v, ux, uy, vx, vy = model._sample_velocity(velocity, plan)
+    ref_u = plan._riesz_skew(u*ux+v*uy, u*u, u*v)
+    ref_v = plan._riesz_skew(u*vx+v*vy, u*v, v*v)
+    np.testing.assert_allclose(model.nonlinear(velocity), np.stack((ref_u, ref_v)).ravel(),
+                               atol=2.e-11, rtol=0.)
+    assert model.nonlinear_with_lifting(model.zero_velocity())[1] == 0.
+    model.close()
 
 
 def test_polynomial_lid_is_a_solenoidal_extension_on_a_rectangle():

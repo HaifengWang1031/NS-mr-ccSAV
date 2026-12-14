@@ -1,4 +1,4 @@
-"""Optional single-device CUDA Fourier–Leray models."""
+"""Optional single-device CUDA solenoidal Fourier models."""
 
 from .model import CudaForcedFourierMHD, CudaFourier, CudaFourierMHD
 

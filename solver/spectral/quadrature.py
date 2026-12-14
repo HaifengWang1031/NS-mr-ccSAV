@@ -141,6 +141,13 @@ class QuadraturePlan:
     def evaluate(self, coefficients: Array) -> Array:
         return self.values_y.T @ coefficients.T @ self.values_x
 
+    def convection_values(self, coefficients: Array) -> Array:
+        """Sample only the field, retaining both halves of the Gauss grid."""
+        if not self._symmetric_convection:
+            return self.evaluate(coefficients)
+        x, y = self._symmetric_axes
+        return x.value(y.value(coefficients).T)
+
     def sample(self, coefficients: Array) -> tuple[Array, Array, Array]:
         """Value and both derivatives, sharing the first tensor contraction."""
         left = self.values_y.T @ coefficients.T
@@ -195,6 +202,14 @@ class QuadraturePlan:
     def _riesz_project(self, values: Array) -> Array:
         x, y = self._riesz_axes
         return y(x(values).T)
+
+    def flux_divergence(self, flux_x: Array, flux_y: Array) -> Array:
+        """Riesz coefficients of div(flux) against zero-trace velocity tests."""
+        x, y = self._riesz_axes
+        dx, dy = self._riesz_derivative_axes
+        result = y(dx(flux_x).T)
+        result += dy(x(flux_y).T)
+        return -result
 
     def _riesz_skew(self, advection: Array, flux_x: Array, flux_y: Array) -> Array:
         """Factor the same discrete weak skew form and apply its mass inverse."""

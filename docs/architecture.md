@@ -59,7 +59,9 @@
 | 顶盖 MHD 加密实验 | [计算](../tools/legendre_mhd_lid.py)、[只读重构](../postprocess/legendre_mhd_lid.py)、[绘图](../postprocess/legendre_mhd_lid_plot.py)、[报告](../tools/report_legendre_mhd_lid.py) | 独立运行编号和来源，按步记录能量及残差，显式选择同阶段同源运行，以总场正交系数比较共同时刻。末段状态仅供核验 |
 | CUDA 矩形 MHD | [设备模型](../solver_gpu/spectral/mhd.py)、[磁场块](../solver_gpu/spectral/_magnetic.py)、[阶段操作](../solver_gpu/spectral/_mhd_stage.py) | 共享三阶 SAV，磁场双列图重放与移位原位更新，使用 gpu-fem 环境 |
 | 矩形 MHD 断点 | [运行层](../run_support/legendre_mhd_checkpoint.py) | 独立 HDF5 格式，静壁 CPU 自然接受节点，三张系数表、标量与完整控制器历史 |
-| CUDA 驻留 Fourier | [CUDA Fourier 模型](../solver_gpu/fourier/model.py)、[周期 Fourier](fourier.md#cuda-fourier) | 复用周期网格与时间格式；频带、NS 压力规范及完整物理散度不变 |
+| 双周期无散 Fourier | [横向基](../solver/fourier/solenoidal.py)、[NS](../solver/fourier/model.py)、[MHD](../solver/fourier/mhd.py)、[CUDA](../solver_gpu/fourier/model.py) | 每场单复系数，零模保留两个均值。NS 保留压力，MHD 检查两场散度 |
+| 双周期固定步对照 | [计算](../tools/benchmark_fourier.py)、[只读报告](../tools/report_fourier.py)、[验证](validation.md#fourier-single) | 显式配对旧、新运行编号。先检查工况、来源、物理场、节点和阶段，再比较计时与内存 |
+| 强无散对流对照 | [计算](../tools/benchmark_spectral_flux.py)、[只读报告](../tools/report_spectral_flux.py)、[验证](validation.md#spectral-flux) | 分开计时单次非线性与含诊断的完整步，核对初值、载荷、提升功、物理场和阶段压力 |
 | CUDA 驻留 FEM | [CudaFEM](../solver_gpu/fem/model.py)、[使用与边界](fem.md#cuda-fem) | CPU 建立空间和稀疏图，GPU 处理求积、双右端 Stokes 及原方程检查 |
 | I/PI 配置与序列化 | [公共控制器](../solver/adaptivity/__init__.py)；`experiments/controllers.py` 为本地配置 adapter | 实验默认值与启用策略留在本地实验配置中 |
 | 运行身份、保存、复用、完成状态 | [run_support/records.py](../run_support/records.py)、[source.py](../run_support/source.py)、下文记录章节 | 显式来源范围；旧可选键、失败前缀、专属表示校验保留 |
@@ -184,11 +186,28 @@ HDF5 记录契约不作为本模型的温度记录接口。见 [Boussinesq 说�
 不修改时间格式或步长控制器。启用时单列滤波的能量和扰动位涡方差耗散率。
 接受态从规范谱系数按需恢复只读 `psi1/psi2/q1/q2`；
 公共 `integrate` 可返回此状态，但公共速度字段记录器不是 QG 持久化接口。
-[FourierMHD](../solver/fourier/mhd.py) 复用同一 Fourier 空间与共同推进/校正，在同一乘积
-内积下推进速度和磁场。谱系数形状为 `(2, 2, ny, nx//2+1)`，两块各用物理扩散系数。
-Leray 消去阶段压力，感应方程用反对称通量。阶段残差针对完整投影方程，散度覆盖两个场
-全部格点。消去的压力以空数组表示，其公开范数为零，六种registry格式均可通过零解
-接口回归；这不扩大非零物理算例的阶数/稳定性资格。实验入口首期仍开放两种SDIRK3固定步。
+
+[双周期 NS 与 MHD](fourier.md) 共用 [FourierSpace](../solver/fourier/space.py) 的网格、
+严格频带和实 FFT。[SolenoidalBasis](../solver/fourier/solenoidal.py) 负责无散状态的
+`compress`、分量谱重构 `expand` 和一般向量载荷分解 `split_load`。令 `nk = nx//2+1`，
+`model.vector(state)` 在 NS 返回 `(1, ny, nk)`，在 MHD 返回 `(2, 1, ny, nk)`，场序为速度、磁场。
+每场零模以实部和虚部分别保存水平、竖直均值。调用实逆 FFT 前先展开为分量谱。
+CPU 的 `state` 也接受经无散检查的完整分量谱。CUDA 的 `state` 接受设备坐标，
+`upload_state` 与 `download_state` 负责实数格点场的传输。
+
+[NS 模型](../solver/fourier/model.py) 的 `nonlinear(z)` 接受横向坐标，
+将两张实速度表生成的三个通量变换回谱空间，按严格频带求散度。
+`cartesian_nonlinear(full)` 可用于检验一般向量场上的反对称对流。两者均返回完整分量载荷。
+[移位 Stokes](../solver/fourier/stokes.py) 用横向分量求速度，用纵向分量恢复零均值压力。
+CPU 与 CUDA 的 `model.solve`、`model.solve_columns` 都返回横向速度坐标，CPU 的
+`model.stage_momentum().solve` 和 `model.backend.solve_coordinates` 也沿用这一布局。
+需要完整速度分量谱时调用 CPU 的 `model.backend.solve` 或 `model.backend.solve_columns`。
+各接口均接收完整右端，逐列检查定常零均值相容性、完整动量残差与物理散度。
+
+[FourierMHD](../solver/fourier/mhd.py) 在乘积内积下推进两场，分别使用黏性与磁扩散率。
+非线性和移位响应均使用横向坐标。感应方程用反对称通量，阶段检查覆盖约化方程和两场全部格点的散度。
+`solve_vector_columns` 单独检查完整分量右端，保留纵向误差供诊断。消去的压力以空数组表示，
+公开范数为零。六种注册格式的零解回归只验证接口，非零算例的精度与稳定性另行验证。
 
 [`FourierLegendreMHD`](../solver/fourier_legendre/model.py) 的能量坐标按
 `(2, 2*K+1, n)` 展平，场序为速度、磁扰动，流向序为平均、余弦、正弦。
@@ -225,11 +244,10 @@ SciPy FFT/DST；非零 Fourier 模态分块并行，线程各自持有带状右�
 以 `model.nu=nu_plus` 乘 `apply_K`。默认 `drag=0`，仅启用时增加摩擦收支列。
 加性外源不乘 SAV 耦合因子。同文件拥有零均值磁通重建及原 PDE 非线性通量／壳层谱诊断，
 面积平均与 rFFT 权重一致。
-[`_mhd_kernels.py`](../solver/fourier/_mhd_kernels.py) 拥有 MHD 的通量、投影、内积与
+[`_mhd_kernels.py`](../solver/fourier/_mhd_kernels.py) 拥有 MHD 的通量、横向收缩、内积与
 双右端求解的融合遍历。移位对角及倒数只在 `(mass, viscosity)` 精确匹配时复用。
-Leray 投影消去动量通量的各向同性部分，因此非线性仅变换对角差、非对角项和感应通量。
-通量样本直接写入 FFTW 对齐缓冲；前向 FFT 后同一次谱遍历按原顺序归一化、去混叠和投影，
-公开变换接口不变。
+动量通量的各向同性部分只产生梯度，因此非线性仅变换对角差、非对角项和感应通量。
+通量样本直接写入 FFTW 对齐缓冲。前向 FFT 后同一次谱遍历完成归一化、去混叠和横向收缩。
 双右端共用移位乘子；求解时按列生成完整谱残差和散度，在批量逆变换后单独检查速度和
 磁场的全格点无穷范数。组合阶段仍独立检查。连续 `complex128` 右端在求解遍历中同时
 核验有限性和严格频带，自共轭列仍单独验对称；异常数据或布局走完整校验。
@@ -238,7 +256,8 @@ MHD 阶段线性组合按给定项顺序在一个谱遍历内累加；不合适�
 R1 的只读回调显式启用打包入口及接受节点谱复用：同一份旧谱用于试步和误差估计，新谱
 用于误差估计与诊断。默认推进仍调用公开 `step` 和 `diagnostics`；R1 拒步不替换缓存，
 续算从物理态重建缓存，保留物理场往返和终点对齐后的原诊断路径。
-受迫模型接受定常谱数组（复制并一次校验）或时间回调（每次校验），不按数组身份缓存回调。
+受迫模型接收两场完整分量谱 `(2, 2, ny, nk)`，先检查无散再压缩。定常外力只编码一次，
+时间回调每次校验。CPU 的 `force(t)`、`transfer_spectra` 与 `flux_potential` 使用压缩后的场坐标。
 三阶 SDIRK 通过动量 adapter 提供右端外力项：显式定常 MHD 谱载荷把阶段权重合并为一个
 标量，再直接进入右端组装，不生成单独的全场组合。时间回调仍按各阶段值逐项组合。
 SDIRK3-mr-ccSAV 的动量 adapter 成对计算两个响应的 SAV 内积。MHD 共享同一遍谱载荷，
@@ -246,7 +265,7 @@ SDIRK3-mr-ccSAV 的动量 adapter 成对计算两个响应的 SAV 内积。MHD �
 及两个载荷范数。只为前三阶段保留供后续右端使用的线性载荷。非常规残差布局或浮点
 范围沿用原范数路径；其他模型保持原动量表示和归约，全物理格点散度检查不变。
 显式设置 `NUMBA_NUM_THREADS>1` 且 rFFT 平面至少有 65,536 个元素时，Fourier MHD 的大谱
-线性组合、组合残差、移位响应核、内积、物理通量乘积和谱投影可用线程；默认及小网格
+线性组合、组合残差、移位响应核、内积、物理通量乘积和横向收缩可用线程。默认及小网格
 走串行核。物理散度逆变换后，并行版在同一遍历取绝对值和每场全格点最大值；NaN 仍导致
 检查失败。块/行并行计算，内积按原分量与行顺序归约；频带、有限性与完整残差检查不省略。
 FFT workers 独立设置，R1 自适应来源同时记录 Numba 线程数与显式线程后端设置。
@@ -390,14 +409,19 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   保留累计计数。空批和分解失败不增加已求解批数。两端的 `woodbury` 只保存最近一次精确移位，
   使用原速度算子复核并做一次线性残差校正。详见 [ADR 0004](adr/0004-curl-woodbury.md)。
   `solenoidal_pressure.py` 在 NumPy 和 CuPy 上用同一套矩差分恢复阶段乘子。
-  `solenoidal_lifting.py` 提供静态无散顶盖。两种 CPU 谱模型共用 `model.py`
-  的速度表示、求积、非线性及诊断。默认完整动量检查，显式关闭压力恢复时仅检查投影方程。
+  `solenoidal_lifting.py` 提供静态无散顶盖。两种 CPU 谱模型共用速度表示、求积和诊断。
+  `solenoidal_model.py` 用无散速度组装通量，缓存顶盖自对流与提升功的投影因子。
+  混合空间保留 `model.py` 的一般反对称形式。默认完整动量检查，显式关闭压力恢复时仅检查投影方程。
+  矩形 MHD 的 `_mhd_fields.py` 共享无迹应力和感应载荷的投影，`mhd_lid.py` 负责竖直磁场的顶盖牵引功。
 - `solver_gpu/spectral/` 初始化从 `solver/spectral/` 复用基、Gauss 点和一维因子。
   原混合模型不装配二维稀疏系统。逐点无散模型上传旋度矩阵和散度矩阵，
   `_solenoidal.py` 的默认分支另上传约化算子并管理固定图 cuDSS 分解。
   [低秩算法](../solver_gpu/spectral/_woodbury.py) 复用 CPU 一维基，负责奇偶布局、
   移位权重、边界系统与变换回代。[CUDA 执行层](../solver_gpu/spectral/_woodbury_cuda.py)
   负责 cuBLAS 句柄、批量乘法与三角求解、跨流事件和双右端图捕获。
+  同一执行层的 `FluxExecution` 为稠密无散 NS 和矩形 MHD 的非线性各自持有固定形状的图。
+  每次只更新输入，载荷和提升功从私有区域一起复制出来。模型切换流时由事件排序，
+  不支持同一实例并发执行。关闭模型时释放图和私有 cuBLAS 资源。
   CUDA Graph 保留私有工作区，图外原址更新移位因子，图输出按次独立保存。
   两条 CUDA 路径都只缓存最近一次移位，使用后调用 `close()`。
   `model.py` 拥有设备系数、
@@ -411,7 +435,7 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   新模型不改变现有记录格式、重启协议或 CPU 默认后端。
 - `solver_gpu/fourier/` 是可选的双周期 NS、电阻 MHD 与受迫 MHD 后端。
   初始化复用 `FourierSpace` 的网格和频带；`model.py` 拥有设备状态、外力和显式传输；
-  `_operators.py` 拥有双精度 FFT 和批量移位响应；只有可销毁的临时半谱允许 cuFFT 覆盖。
+  `_operators.py` 拥有横向坐标编解码、双精度 FFT 和批量移位响应。只有可销毁的临时半谱允许 cuFFT 覆盖。
   `_reductions.py` 对连续数组计算 Parseval、SAV、双右端与 MHD 阶段动量缺陷、
   全物理网格散度极值和受迫 MHD 诊断。
   `_nonlinear.py` 拥有去混叠通量；大网格 MHD 按物理行分块，沿 y 轴只变换保留的 x 频带，
@@ -420,7 +444,7 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   大网格 MHD 只在严格频带内保留跨阶段载荷，由 `_stage_band.py` 按原顺序
   拼回完整双右端；复用组合阶段的双场散度 FFT 形状逐个检查两个响应。
   `_reductions.py` 写入组合阶段的散度半谱时同时规约连续性最大值，不生成全谱模长数组。
-  CPU 控制器读取规约标量；CPU Fourier 默认路径、持久化和现有实验入口不变。
+  CPU 控制器读取规约标量。
 
 共同推进器保留当前状态、每步标量诊断、最后接受步的阶段压力及指定快照，不默认保存
 每一步全场。诊断、阶段和根历史随步数增长。快照保存请求与实际时刻；最近节点同距时
@@ -540,10 +564,11 @@ experiments/records.py（本地材料：`../experiments/records.py`） 仅保留
 | MAC 自然节点续算 | [mac_checkpoint](../run_support/mac_checkpoint.py) | 独立的 `mac-natural-node-v1` 面场、SAV 标量和 PI 续算状态。[报告工具](../tools/mac_restart_report.py) 只读显式运行编号 |
 | 排版/外部工具 | [postprocess/plotting.py](../postprocess/plotting.py) 的 `latex_binary`、`usetex_available`、`latex_style` | 唯一工具定位入口：先查 `PATH`，再查 `/Library/TeX/texbin`、`/usr/local/texlive/*/bin/*` 等标准位置（MacTeX 常不在非登录 shell 的 `PATH`）。`latex_style` 有工具链时启用 `text.usetex`、否则回退 mathtext；需要 PDF 表的分析（no_slip 参考收敛等）经此判断是否编译，缺工具记 `pdf_status` 而不是数值失败 |
 | 周期 Fourier | `experiments/periodic_ns/records.py:load_periodic`（本地） | Fourier 表示、布局与压力标签 |
+| 双周期 Fourier 定步基准 | [只读对照](../tools/report_fourier.py) | 在 `runs/fourier_single` 读取显式配对的清单与 NPZ。核对旧版 `fourier_leray` 和新版 `fourier_solenoidal`、`transverse_complex_v1` 标签。报告输出到 `reports/fourier_single` |
 | 周期 Fourier MHD | `experiments/periodic_mhd/records.py:load_mhd`（本地） | 独立记录家族，补充 `final/magnetic`、`snapshots/magnetic`，省略阶段压力，检查两次校正计数。Zhou 算例另外保存和校验 `snapshots/flux` 与 `snapshots/current`，由本地 `analyze_zhou` 读取两条显式运行记录 |
 | 受迫 MHD 逆级联 | `experiments/inverse_cascade/records.py:load`（本地） | 独立记录家族，复用公共 HDF5 与来源机制；补充磁场及 `spectra/{times,K,Pi_E,Pi_Q,E_u,E_B}`，检查谱抽样与接受步对齐、双场形状及两次标量校正。低通收支列 `E_low/Q_low/power_*_low/diss_*_low` 为**可选**：新记录写入并校验形状，旧记录缺列不得报错、不回填。只读分析显式指定运行、完成扫描或 chain，burn-in/块长为分析参数，不自动扫描或求解 |
 | 受迫 MHD R1 | `experiments/mhd_r1/records.py:load_r1`（本地） | 复用公共 HDF5，补充初末磁场与 `spectra/{step,times,K,E_u,E_B,Pi_E,Pi_Q}`；仅完整记录可复用并生成报告 |
-| 受迫 MHD R1 自适应 | `experiments/mhd_r1/adaptive_records.py`（本地） | 独立表示 `fourier-mhd-r1-adaptive-v1`；JSONL 提交前缀及按接受步去重的 NPZ 样本，manifest 绑定提交边界与两代续算状态；读者无需构造模型 |
+| 受迫 MHD R1 自适应 | `experiments/mhd_r1/adaptive_records.py`（本地） | `fourier-mhd-r1-adaptive-v1` 的检查点仍保存物理场。JSONL 提交前缀及按接受步去重的 NPZ 样本由 manifest 绑定提交边界与两代续算状态。只读加载无需构造模型，历史记录保留原身份，同源续算仍须校验配置和来源 |
 | Channel | `experiments/channel_ns/records.py:load_channel`（本地） | 周期面布局、壁面与阶段压力 |
 | Bandaru 通道 MHD | `experiments/bandaru_mhd/records.py`（本地） | 普通与 mr-ccSAV 固定步 SDIRK3；保存面速度、顶点磁通、中心线和受力时序；SAV 另存各阶段标量、两次校正及冻结因子。可另存较密的动画节点。格式对比及动画只读显式完整运行，不启动积分 |
 | Bandaru Fig. 13 | `experiments/bandaru_mhd/plot_figure13.py`（本地） | 分支记录独立于单次启动；保存各 \(Q\) 点的初末场、末段诊断、有限窗资格。只读绘图不续接、不积分 |
@@ -748,6 +773,7 @@ Git读取禁用可选索引刷新与fsmonitor hook，不接受环境覆盖实际
 
 | 修改内容 | 优先运行的已有测试 |
 | --- | --- |
+| 双周期 Fourier 坐标与压力 | `tests/core/test_fourier_{solenoidal,model,stokes,integration,mhd}.py`，实卡对照见 `tests/gpu/test_fourier.py`。运行与报告的读写检查见 `tests/checks/test_fourier_workflow.py` |
 | 受迫 MHD 高／负阶耗散、常数摩擦与通量 | `tests/core/test_forced_mhd.py`；本地 `tests/tasks/test_inverse_cascade_workflow.py` 保留逆级联记录验证，`tests/tasks/test_r1_adaptive.py` 验证 R1 自适应续算 |
 | 共同控制器配置 | `tests/tasks/test_controller_config.py` 及受影响家族的 workflow 测试 |
 | FEM 装配或动量表示 | `tests/core/test_fem_weak_load.py`；core 下 `test_backflow_outlet.py`、`test_wedge_cavity.py`、`test_hele_shaw_inlet.py` 保留独立功参照 |

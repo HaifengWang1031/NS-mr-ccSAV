@@ -1,4 +1,4 @@
-"""CUDA execution resources for the batched Legendre Woodbury solve."""
+"""Private cuBLAS workspaces and graph replay for Legendre solves and fluxes."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -88,7 +88,7 @@ class BoundaryCholesky:
 
 
 class _PairGraph:
-    """Capture the repeated two-column transform with private scratch storage."""
+    """Replay a fixed-shape array transformation with private scratch storage."""
 
     def __init__(self, apply: Callable[[cp.ndarray], cp.ndarray], rhs: cp.ndarray) -> None:
         self._input = cp.empty_like(rhs, order='F')
@@ -113,7 +113,7 @@ class _PairGraph:
         result = cp.empty_like(self._output, order='F')
         self._input[...] = rhs
         self._graph.launch(cp.cuda.get_current_stream())
-        # The first solution is still live when the refinement graph runs.
+        # Previous stage loads and refinement solutions must survive later replays.
         result[...] = self._output
         return result
 
@@ -122,7 +122,7 @@ class BatchExecution:
     """Order access to shared buffers across sequential calls on different streams."""
 
     def __init__(self) -> None:
-        self._pair: _PairGraph | None = None
+        self._graph: _PairGraph | None = None
         self._stream = cp.cuda.get_current_stream()
         self._ready = cp.cuda.Event(disable_timing=True)
         self._ready.record()
@@ -135,20 +135,79 @@ class BatchExecution:
 
     def __exit__(self, *exc: object) -> None:
         # Even a failed solve may already have enqueued work using the pool.
+        self.record_ready()
+
+    def record_ready(self) -> None:
         self._ready.record()
 
     @property
     def captured(self) -> bool:
-        return self._pair is not None
+        return self._graph is not None
 
     def run(self, apply: Callable[[cp.ndarray], cp.ndarray], rhs: cp.ndarray) -> cp.ndarray:
         """Replay the two-column SAV batch. Other batch sizes run the same operations eagerly."""
         if rhs.shape[1] != 2:
             return apply(rhs)
-        if self._pair is None:
-            self._pair = _PairGraph(apply, rhs)
-        return self._pair.solve(rhs)
+        return self.replay(apply, rhs)
+
+    def replay(self, apply: Callable[[cp.ndarray], cp.ndarray], rhs: cp.ndarray) -> cp.ndarray:
+        if self._graph is None:
+            self._graph = _PairGraph(apply, rhs)
+        return self._graph.solve(rhs)
 
     def close(self) -> None:
         self._ready.synchronize()
-        self._pair = None
+        self._graph = None
+
+
+class FluxExecution:
+    """One fixed quadrature and one packed input per model, independent of step size."""
+
+    def __init__(self, size: int) -> None:
+        self._size = size
+        self._blas = BatchBLAS()
+        self._execution = BatchExecution()
+        self._device = cp.cuda.Device().id
+        self._closed = False
+
+    def matmul(self, a: cp.ndarray, b: cp.ndarray) -> cp.ndarray:
+        """A 2D product using the capture stream's handle, including transpose views."""
+        if (a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]
+                or a.dtype != cp.float64 or b.dtype != cp.float64):
+            raise ValueError('Expected compatible FP64 flux matrices')
+        ta, tb = a.flags.f_contiguous, b.flags.f_contiguous
+        left = cp.ascontiguousarray(a.T if ta else a)
+        right = cp.ascontiguousarray(b.T if tb else b)
+        out = self._blas.product(left[None, None], right[None, None], transpose_a=ta, transpose_b=tb)
+        return out[0, 0]
+
+    def record_ready(self) -> None:
+        """Include fixed boundary uploads in the first cross-stream wait."""
+        self._execution.record_ready()
+
+    def run(self, assemble: Callable[[cp.ndarray], tuple[cp.ndarray, cp.ndarray | float]],
+            velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
+        if self._closed:
+            raise RuntimeError('The flux workspace was closed')
+        if (velocity.shape != (self._size,) or velocity.dtype != cp.float64
+                or velocity.device.id != self._device or cp.cuda.Device().id != self._device):
+            raise ValueError('Expected a packed FP64 field on the active model device')
+
+        def packed(value: cp.ndarray) -> cp.ndarray:
+            self._blas.bind()
+            load, work = assemble(value)
+            # A fixed wall contributes a device scalar. Copy it out with its
+            # load so the next stage cannot overwrite either result.
+            return cp.concatenate((load, work.reshape(1))) if isinstance(work, cp.ndarray) else load
+
+        with self._execution:
+            result = self._execution.replay(packed, velocity)
+        if result.size == self._size:
+            return result, 0.
+        return result[:-1], result[-1:].reshape(())
+
+    def close(self) -> None:
+        if not self._closed:
+            self._execution.close()
+            self._blas.close()
+            self._closed = True

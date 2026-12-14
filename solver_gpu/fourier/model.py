@@ -43,7 +43,7 @@ class _Solution:
 
 class _Periodic(ABC):
     def __init__(self, space: FourierSpace, nu: float, *, device: int, tolerance: float,
-                 projected: bool) -> None:
+                 is_mhd: bool) -> None:
         if not np.isfinite([nu, tolerance]).all() or min(nu, tolerance) <= 0:
             raise ValueError('Require positive finite viscosity and tolerance')
         if type(device) is not int or device < 0:
@@ -62,20 +62,22 @@ class _Periodic(ABC):
             raise RuntimeError(f'CUDA device {device} is unavailable ({count} visible)')
         self.space, self.nu, self.tolerance = space, float(nu), float(tolerance)
         self._cp, self._device = cp, cp.cuda.Device(device)
-        self._projected = projected
+        self._is_mhd = is_mhd
         self._owner = object()
-        self._shape = ((2, 2) if projected else (2,)) + space.spectral_shape
+        self._cartesian = ((2, 2) if is_mhd else (2,)) + space.spectral_shape
+        self._shape = ((2, 1) if is_mhd else (1,)) + space.spectral_shape
         self._constant: cp.ndarray | None = None
         self._force_at: Callable[[float], _Spectrum | cp.ndarray] | None = None
         self._damping: cp.ndarray
         with self._device:
             self._ops = Operators(space)
 
-    def _spectrum(self, array: cp.ndarray) -> cp.ndarray:
+    def _spectrum(self, array: cp.ndarray, *, cartesian: bool = False) -> cp.ndarray:
+        shape = self._cartesian if cartesian else self._shape
         if (not isinstance(array, self._cp.ndarray) or array.device.id != self._device.id
-                or array.shape != self._shape or array.dtype != self._cp.complex128
+                or array.shape != shape or array.dtype != self._cp.complex128
                 or not array.flags.c_contiguous):
-            raise ValueError(f'Expected contiguous complex128 Fourier coefficients of shape {self._shape} on this device')
+            raise ValueError(f'Expected contiguous complex128 Fourier coefficients of shape {shape} on this device')
         return array
 
     def _force_field(self, field: _Spectrum | cp.ndarray, *, retain: bool) -> cp.ndarray:
@@ -84,14 +86,14 @@ class _Periodic(ABC):
             # The callback can immediately refill its host buffer.
             array = cp.asarray(field, dtype=cp.complex128, order='C', blocking=True)
         else:
-            array = self._spectrum(field)
-            if retain:
+            array = self._spectrum(field, cartesian=True)
+            if retain and not self._is_mhd:
                 array = array.copy()
-        self._ops.validate(self._spectrum(array))
-        if self._projected:
-            physical = cp.max(self._ops.physical_max(self._ops.divergence(array), overwrite=True))
-            if not bool(physical <= self.tolerance*(1+cp.max(cp.abs(array)))):
-                raise ValueError('MHD forcing must be divergence free')
+        self._spectrum(array, cartesian=True)
+        if self._is_mhd:
+            # Compress only after checking the original force, on every callback.
+            return self._ops.compress(array, self.tolerance)
+        self._ops.validate(array)
         return array
 
     def _set_force(self, force: _Force | None) -> None:
@@ -107,7 +109,7 @@ class _Periodic(ABC):
     def upload_state(self, state: State) -> _Resident:
         """Upload real collocated [y,x] samples; apply the same strict filter as the CPU model."""
         fields: tuple[_Real, ...] = (state.u, state.v)
-        if self._projected:
+        if self._is_mhd:
             if not isinstance(state, MHDState) or not isinstance(state.magnetic, np.ndarray) \
                     or state.magnetic.shape != (2, *self.space.shape):
                 raise ValueError('Expected a Fourier MHDState with two magnetic components')
@@ -118,27 +120,29 @@ class _Periodic(ABC):
             raise ValueError('Expected real finite periodic samples with this grid, time and SAV scalar')
         with self._device:
             physical = self._cp.asarray(np.stack(fields), dtype=self._cp.float64, blocking=True)
-            z = self._ops.to_spectral(physical).reshape(self._shape)
+            z = self._ops.to_spectral(physical).reshape(self._cartesian)
+            z = self._ops.compress(z, self.tolerance)
             return self._resident(float(state.t), z, float(state.r))
 
     def download_state(self, state: _Resident) -> State:
         """Export in the corresponding CPU Fourier state layout."""
         with self._device:
-            physical = self._ops.to_physical(self.vector(state)).get()
-        if self._projected:
+            z = self.vector(state)
+            physical = self._ops.to_physical(self._ops.expand(z), overwrite=True).get()
+        if self._is_mhd:
             return MHDState(state.t, physical[0, 0], physical[0, 1], state.r, magnetic=physical[1])
         return State(state.t, physical[0], physical[1], state.r)
 
     def download_stage_pressure(self, stage: Stage) -> _Real:
-        """Export the real NS incremental multiplier; projected MHD has no pressure array."""
+        """Export the real NS incremental multiplier; MHD has no pressure array."""
         p = stage.pressure
-        shape = (0,) if self._projected else self.space.spectral_shape
+        shape = (0,) if self._is_mhd else self.space.spectral_shape
         cp = self._cp
         if (not isinstance(p, cp.ndarray) or p.device.id != self._device.id
                 or p.shape != shape or p.dtype != cp.complex128):
             raise ValueError('Expected Fourier stage pressure on this model device and space')
         with self._device:
-            return p.real.get() if self._projected else self._ops.to_physical(p).get()
+            return p.real.get() if self._is_mhd else self._ops.to_physical(p).get()
 
     def _resident(self, t: float, z: cp.ndarray, r: float, scalar: cp.ndarray | None = None,
                   divergences: tuple[float, ...] | None = None) -> _Resident:
@@ -155,12 +159,14 @@ class _Periodic(ABC):
     def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> _Resident:
         with self._device:
             z = self._spectrum(velocity)
-            self._ops.validate(z)
+            self._ops.validate(z, coordinates=True)
             return self._resident(t, z, r)
 
     def combine(self, *terms: tuple[float, cp.ndarray]) -> cp.ndarray:
         from ._stage_ops import combine
 
+        if any(z.shape != terms[0][1].shape for _, z in terms[1:]):
+            raise ValueError('Cannot combine different Fourier layouts')
         with self._device:
             return combine(*terms)
 
@@ -181,12 +187,12 @@ class _Periodic(ABC):
     def _nonlinear(self, z: cp.ndarray) -> cp.ndarray:
         from ._nonlinear import mhd, navier_stokes
 
-        return (mhd if self._projected else navier_stokes)(self._ops, z)
+        return mhd(self._ops, z) if self._is_mhd else navier_stokes(self._ops, z, coordinates=True)
 
     def nonlinear(self, velocity: cp.ndarray) -> cp.ndarray:
         with self._device:
             z = self._spectrum(velocity)
-            self._ops.validate(z)
+            self._ops.validate(z, coordinates=True)
             return self._nonlinear(z)
 
     def solve(self, rhs: cp.ndarray, *, mass: float, viscosity: float) -> _Solution:
@@ -196,19 +202,20 @@ class _Periodic(ABC):
         from ._stage_ops import response_checks
 
         if (not np.isfinite([mass, viscosity]).all() or min(mass, viscosity) < 0
-                or (mass == 0 and (viscosity == 0 or self._projected))):
+                or (mass == 0 and (viscosity == 0 or self._is_mhd))):
             raise ValueError('Invalid shifted periodic response coefficients')
         if not columns:
-            if self._projected:
+            if self._is_mhd:
                 return []
             raise ValueError('At least one Stokes RHS required')
         cp = self._cp
         with self._device:
-            rhs = cp.stack([self._spectrum(z) for z in columns])
-            self._ops.validate(rhs)
-            if mass == 0 and bool(cp.max(cp.abs(rhs[..., 0, 0])) > 1e-13*(1+cp.max(cp.abs(rhs)))):
+            rhs = cp.stack([self._spectrum(z, cartesian=not self._is_mhd) for z in columns])
+            self._ops.validate(rhs, coordinates=self._is_mhd)
+            if mass == 0 and bool(cp.any(cp.max(cp.abs(rhs[..., 0, 0]), axis=1)
+                                         > 1e-13*(1+cp.max(cp.abs(rhs), axis=(1, 2, 3))))):
                 raise ValueError('Steady periodic Stokes requires zero-mean forcing')
-            z, p = self._ops.response(rhs, self._damping, mass=mass, viscosity=viscosity, projected=self._projected)
+            z, p = self._ops.response(rhs, self._damping, mass=mass, viscosity=viscosity, is_mhd=self._is_mhd)
             residual, physical, valid = response_checks(self, z, p, rhs, mass, viscosity)
             values = cp.stack((residual, physical, valid), axis=1).get()
             result = []
@@ -229,28 +236,36 @@ class _Periodic(ABC):
         with self._device:
             div = state.divergences
             if div is None:
-                magnitude = self._ops.physical_max(self._ops.divergence(z), overwrite=True)
+                magnitude = self._ops.physical_max(self._ops.coordinate_divergence(z), overwrite=True)
                 div = tuple(map(float, cp.atleast_1d(magnitude).get()))
             return self._diagnostic_values(state, z, self._force(state.t), div)
 
 
 class CudaFourier(_Periodic):
-    """Periodic Navier–Stokes; force coefficients are band limited but not projected."""
+    """Periodic Navier–Stokes; force coefficients are band limited Cartesian loads."""
 
     def __init__(self, space: FourierSpace, nu: float, *, force: _Force | None = None,
                  device: int = 0, tolerance: float = 1e-10) -> None:
-        super().__init__(space, nu, device=device, tolerance=tolerance, projected=False)
+        super().__init__(space, nu, device=device, tolerance=tolerance, is_mhd=False)
         self._damping = self._ops.k2
         self._set_force(force)
+
+    def cartesian_nonlinear(self, full: cp.ndarray) -> cp.ndarray:
+        """Unconstrained vector input for validating the skew operator."""
+        from ._nonlinear import navier_stokes
+
+        with self._device:
+            self._ops.validate(self._spectrum(full, cartesian=True))
+            return navier_stokes(self._ops, full)
 
     def _diagnostic_values(self, state: _Resident, z: cp.ndarray, force: cp.ndarray | None,
                            div: tuple[float, ...]) -> dict[str, float]:
         cp, ops = self._cp, self._ops
-        curl = 1j*(ops.kx*z[1]-ops.ky*z[0])
+        curl = -cp.sqrt(ops.k2)*z[0]
         k = .5*ops.inner(z, z)
         h1 = ops.inner(z, self._damping*z)
-        power = ops.inner(force, z) if force is not None else 0.
-        values = cp.stack((k, h1, .5*ops.inner(curl, curl), cp.asarray(power), z[0,0,0].real, z[1,0,0].real)).get()
+        power = ops.inner(ops.encode(force), z) if force is not None else 0.
+        values = cp.stack((k, h1, .5*ops.inner(curl, curl), cp.asarray(power), z[0,0,0].real, z[0,0,0].imag)).get()
         kinetic, seminorm, enstrophy, work, u, v = map(float, values)
         return {'kinetic': kinetic, 'modified_energy': kinetic+.5*(state.r-1)**2,
                 'h1_seminorm_squared': seminorm, 'r': state.r, 'divergence_inf': div[0],
@@ -259,6 +274,30 @@ class CudaFourier(_Periodic):
 
 
 class _MHD(_Periodic):
+    def solve_vector_columns(self, columns: Sequence[cp.ndarray], *, mass: float,
+                             viscosity: float) -> list[_Solution]:
+        """Check unprojected Cartesian loads, retaining any longitudinal error."""
+        if not np.isfinite([mass, viscosity]).all() or mass <= 0 or viscosity < 0:
+            raise ValueError('Invalid shifted MHD coefficients')
+        if not columns:
+            return []
+        cp, ops = self._cp, self._ops
+        with self._device:
+            rhs = cp.stack([self._spectrum(z, cartesian=True) for z in columns])
+            ops.validate(rhs)
+            z, p = ops.response(rhs, self._damping, mass=mass, viscosity=viscosity, is_mhd=True)
+            axes = (1, 2, 3, 4)
+            defect = (mass+viscosity*self._damping)*z-rhs
+            residual = cp.max(cp.abs(defect), axis=axes)/(1+cp.max(cp.abs(rhs), axis=axes))
+            div = cp.max(ops.physical_max(ops.divergence(z), overwrite=True), axis=1)
+            scale = 1+cp.max(cp.abs(z), axis=axes)
+            metrics = cp.stack((residual, div, scale), axis=1).get()
+            if (not np.isfinite(metrics).all() or np.any(metrics[:, 0] > self.tolerance)
+                    or np.any(metrics[:, 1] > self.tolerance*metrics[:, 2])):
+                raise RuntimeError('CUDA Fourier momentum/divergence check failed')
+            return [_Solution(u, q, float(r), float(d)) for u, q, (r, d, _) in zip(z, p, metrics, strict=True)]
+
+
     def _base_diagnostics(self, state: _Resident, div: tuple[float, ...], kinetic: float,
                           magnetic: float) -> dict[str, float]:
         total = kinetic+magnetic
@@ -274,7 +313,7 @@ class CudaFourierMHD(_MHD):
                  tolerance: float = 1e-10) -> None:
         if not np.isfinite(eta) or eta <= 0:
             raise ValueError('Require positive finite magnetic diffusivity')
-        super().__init__(space, nu, device=device, tolerance=tolerance, projected=True)
+        super().__init__(space, nu, device=device, tolerance=tolerance, is_mhd=True)
         self.eta = float(eta)
         with self._device:
             k2 = self._ops.k2
@@ -297,7 +336,7 @@ class CudaForcedFourierMHD(_MHD):
                  drag: float = 0., device: int = 0, tolerance: float = 1e-10) -> None:
         if not np.isfinite([nu_minus, drag]).all() or min(nu_minus, drag) < 0:
             raise ValueError('Require finite nonnegative inverse damping and drag')
-        super().__init__(space, nu_plus, device=device, tolerance=tolerance, projected=True)
+        super().__init__(space, nu_plus, device=device, tolerance=tolerance, is_mhd=True)
         self.nu_minus, self.drag = float(nu_minus), float(drag)
         with self._device:
             self._small = nu_plus*self._ops.k2**2
@@ -318,7 +357,8 @@ class CudaForcedFourierMHD(_MHD):
         keys = ('kinetic', 'magnetic', 'power_u', 'power_B', 'potential_squared', 'power_Q',
                 'dissipation_E_small', 'dissipation_Q_small', 'dissipation_E_large', 'dissipation_Q_large',
                 'mean_u', 'mean_v', 'mean_Bx', 'mean_By')
-        values = xp.concatenate((moments, z[..., 0, 0].real.ravel())).get()
+        means = z[:, 0, 0, 0]
+        values = xp.concatenate((moments, xp.stack((means.real, means.imag), axis=1).ravel())).get()
         host = dict(zip(keys, map(float, values), strict=True))
         result = {**self._base_diagnostics(state, div, host['kinetic'], host['magnetic']), **host}
         result['dissipation'] = result['dissipation_E_small']+result['dissipation_E_large']

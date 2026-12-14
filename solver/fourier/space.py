@@ -1,10 +1,11 @@
 """Collocated doubly periodic space, forward-normalized real FFT and strict 2/3 band.
 
 Physical arrays end in (ny,nx); spectral arrays end in (ny,nx//2+1).
-Velocity has a component axis immediately before these two axes. There are no
+Cartesian vectors have two components. SolenoidalBasis owns the coordinate codec. There are no
 duplicated periodic endpoints. Public transformations always allocate new arrays.
 """
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -12,6 +13,11 @@ from numba import njit
 from numpy.typing import NDArray
 
 from ._fftw import FFTWTransforms
+
+FOURIER_METADATA = MappingProxyType({
+    'discretization': 'fourier_solenoidal',
+    'coefficient_layout': 'transverse_complex_v1',
+})
 
 RealArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
@@ -91,7 +97,7 @@ class FourierSpace:
     def metadata(self) -> dict[str, Any]:
         xmax = int(np.ceil(self.nx/3)-1)
         ymax = int(np.ceil(self.ny/3)-1)
-        return {'boundary': 'periodic_xy', 'discretization': 'fourier_leray',
+        return {'boundary': 'periodic_xy', **FOURIER_METADATA,
                 'field_layout': 'collocated_yx', 'fft_norm': 'forward',
                 'dealias': 'strict_2_3', 'retained_mx': [-xmax, xmax],
                 'retained_my': [-ymax, ymax],
@@ -157,4 +163,6 @@ class FourierSpace:
 
     def inner(self, left: ComplexArray, right: ComplexArray) -> float:
         """Real L2 pairing, including conjugation, half-spectrum multiplicity and area."""
+        if left.shape != right.shape:
+            raise ValueError('Cannot pair different Fourier layouts')
         return float(self.area*np.sum(self.weights*np.real(np.conj(left)*right)))

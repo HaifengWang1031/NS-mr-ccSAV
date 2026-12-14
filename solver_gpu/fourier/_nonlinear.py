@@ -15,6 +15,21 @@ _MHD_TILE_POINTS = 1 << 22
 _MHD_TILE_ROWS = 256
 
 
+_NS_FLUX = cp.ElementwiseKernel(
+    'float64 u, float64 v', 'float64 xx, float64 xy, float64 yy',
+    'xx = u * u; xy = u * v; yy = v * v;',
+    'fourier_ns_flux',
+)
+_NS_FLUX_DIVERGENCE = cp.ElementwiseKernel(
+    'complex128 xx, complex128 xy, complex128 yy, float64 kx, float64 ky, bool keep, float64 inv_size',
+    'complex128 out_u, complex128 out_v',
+    '''const double scale = keep ? inv_size : 0.;
+       const auto x = kx * (scale * xx) + ky * (scale * xy);
+       const auto y = kx * (scale * xy) + ky * (scale * yy);
+       out_u = complex<double>(-x.imag(), x.real());
+       out_v = complex<double>(-y.imag(), y.real());''',
+    'fourier_ns_flux_divergence',
+)
 _NS_KINEMATICS = cp.ElementwiseKernel(
     'complex128 u, complex128 v, float64 kx, float64 ky',
     'complex128 copy_u, complex128 copy_v, complex128 rotation, complex128 divergence',
@@ -26,14 +41,14 @@ _NS_KINEMATICS = cp.ElementwiseKernel(
        divergence = complex<double>(-div.imag(), div.real());''',
     'fourier_ns_kinematics', options=('--fmad=false',),
 )
-_NS_PRODUCTS = cp.ElementwiseKernel(
+_NS_SKEW_PRODUCTS = cp.ElementwiseKernel(
     'float64 u, float64 v, float64 omega, float64 div', 'float64 ax, float64 ay, float64 energy',
     '''ax = -v * omega + .5 * u * div;
        ay = u * omega + .5 * v * div;
        energy = .5 * (u * u + v * v);''',
     'fourier_ns_rotational_products',
 )
-_NS_OUTPUT = cp.ElementwiseKernel(
+_NS_SKEW_OUTPUT = cp.ElementwiseKernel(
     'complex128 ax, complex128 ay, complex128 energy, float64 kx, float64 ky, bool keep, float64 inv_size',
     'complex128 out_u, complex128 out_v',
     '''const double scale = keep ? inv_size : 0.;
@@ -53,42 +68,44 @@ _MHD_PRODUCTS = cp.ElementwiseKernel(
 _MHD_OUTPUT = cp.ElementwiseKernel(
     'complex128 diff, complex128 shear, complex128 emf, '
     'float64 kx, float64 ky, float64 inverse_k2, bool keep, float64 inv_size',
-    'complex128 out_u, complex128 out_v, complex128 out_bx, complex128 out_by',
+    'complex128 momentum, complex128 induction',
     '''const double scale = keep ? inv_size : 0.;
-       const complex<double> q = ((kx * kx - ky * ky) * (shear * scale)
-                                  - (kx * ky) * (diff * scale)) * inverse_k2;
-       const complex<double> e = emf * scale;
-       const complex<double> iq(-q.imag(), q.real()), ie(-e.imag(), e.real());
-       out_u = -ky * iq;
-       out_v = kx * iq;
-       out_bx = -ky * ie;
-       out_by = kx * ie;''',
+       const double inverse_norm = sqrt(inverse_k2);
+       momentum = ((kx * kx - ky * ky) * (shear * scale)
+                   - (kx * ky) * (diff * scale)) * inverse_norm;
+       induction = ((kx * kx + ky * ky) * inverse_norm) * (emf * scale);''',
     'fourier_mhd_output',
 )
 
 
-def navier_stokes(ops: Operators, velocity: cp.ndarray) -> cp.ndarray:
-    """Half (advective + conservative) = omega J u + grad(|u|²/2) + u div(u)/2."""
-    fields = cp.empty((4, *velocity.shape[-2:]), dtype=cp.complex128)
-    _NS_KINEMATICS(*velocity, ops.kx, ops.ky, *fields)
+def navier_stokes(ops: Operators, velocity: cp.ndarray, *, coordinates: bool = False) -> cp.ndarray:
+    """Use flux divergence for transverse coordinates and skew form for general inputs."""
+    if coordinates:
+        fields = ops.expand(velocity)
+        multiply, assemble = _NS_FLUX, _NS_FLUX_DIVERGENCE
+    else:
+        fields = cp.empty((4, *velocity.shape[-2:]), dtype=cp.complex128)
+        _NS_KINEMATICS(*velocity, ops.kx, ops.ky, *fields)
+        multiply, assemble = _NS_SKEW_PRODUCTS, _NS_SKEW_OUTPUT
     samples = ops.to_physical(fields, overwrite=True)
     del fields
     products = cp.empty((3, *samples.shape[-2:]), dtype=cp.float64)
-    _NS_PRODUCTS(*samples, *products)
+    multiply(*samples, *products)
     del samples
     # Fuse forward normalization and the strict cutoff into the output sweep.
     modes = cp.fft.rfft2(products)
     del products
-    result = cp.empty_like(velocity)
-    _NS_OUTPUT(*modes, ops.kx, ops.ky, ops.mask, ops.inverse_size, *result)
+    # Pressure recovery needs the complete two-component load in both paths.
+    result = cp.empty((2, *velocity.shape[-2:]), dtype=cp.complex128)
+    assemble(*modes, ops.kx, ops.ky, ops.mask, ops.inverse_size, *result)
     return result
 
 
 def mhd(ops: Operators, velocity: cp.ndarray) -> cp.ndarray:
-    """Return projected trace-free momentum and antisymmetric induction flux."""
+    """Contract both flux divergences with the conjugate of i*(-ky,kx)/|k|."""
     if ops.space.nx*ops.space.ny >= _MHD_TILE_POINTS:
         return _tiled_mhd(ops, velocity)
-    (u, v), (bx, by) = ops.to_physical(velocity)
+    (u, v), (bx, by) = ops.to_physical(ops.expand(velocity), overwrite=True)
     products = cp.empty((3, *u.shape), dtype=cp.float64)
     _MHD_PRODUCTS(u, v, bx, by, *products)
     del u, v, bx, by
@@ -96,7 +113,7 @@ def mhd(ops: Operators, velocity: cp.ndarray) -> cp.ndarray:
     del products
     result = cp.empty_like(velocity)
     _MHD_OUTPUT(*modes, ops.kx, ops.ky, ops.inverse_k2, ops.mask,
-                ops.inverse_size, *result[0], *result[1])
+                ops.inverse_size, result[0, 0], result[1, 0])
     return result
 
 
@@ -104,8 +121,8 @@ def _tiled_mhd(ops: Operators, velocity: cp.ndarray, *, compact: bool = False) -
     """Evaluate all physical points but transform only useful x modes along y."""
     ny, nx = ops.space.shape
     end = (nx-1)//3+1  # Strict |kx index| < nx/3, including zero.
-    # Transform y in place on a private, y-contiguous copy of the retained bins.
-    columns = cp.ascontiguousarray(velocity[..., :end].swapaxes(-1, -2))
+    # Expand only the retained x bins before the in-place y transform.
+    columns = cp.ascontiguousarray(ops.expand(velocity[..., :end]).swapaxes(-1, -2))
     y_samples = ifft(columns, axis=-1, norm='forward', overwrite_x=True).swapaxes(-1, -2)
     del columns
     kept = cp.empty((3, end, ny), dtype=cp.complex128)
@@ -128,10 +145,10 @@ def _tiled_mhd(ops: Operators, velocity: cp.ndarray, *, compact: bool = False) -
         for src, dst in ((slice(0, half+1), slice(0, half+1)),
                          (slice(ny-half, ny), slice(half+1, 2*half+1))):
             _MHD_OUTPUT(*modes[:, src], ops.kx[:, :end], ops.ky[src], ops.inverse_k2[src, :end],
-                        ops.mask[src, :end], ops.inverse_size, *result[0, :, dst], *result[1, :, dst])
+                        ops.mask[src, :end], ops.inverse_size, result[0, 0, dst], result[1, 0, dst])
         return result
     result = cp.empty_like(velocity)
     result[..., end:] = 0.
     _MHD_OUTPUT(*modes, ops.kx[:, :end], ops.ky, ops.inverse_k2[:, :end], ops.mask[:, :end],
-                ops.inverse_size, *result[0, ..., :end], *result[1, ..., :end])
+                ops.inverse_size, result[0, 0, :, :end], result[1, 0, :, :end])
     return result

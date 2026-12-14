@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from solver.spectral._mhd_fields import Axis, magnetic_divergence, reconstruct, rotation
+from solver.spectral._mhd_fields import Axis, magnetic_divergence, project_fluxes, reconstruct
 from solver.spectral.assembly import Array, Space
 from solver.spectral.mhd import LegendreMHDState
 from solver.spectral.solenoidal import _finite, _size
@@ -36,6 +36,7 @@ class CudaLegendreMHD:
             import cupy as cp
             from ._magnetic import MagneticSolver
             from ._solenoidal import CurlStokes
+            from ._woodbury_cuda import FluxExecution
         except (ImportError, OSError) as exc:
             raise RuntimeError('CudaLegendreMHD requires the gpu-fem extra') from exc
 
@@ -60,6 +61,7 @@ class CudaLegendreMHD:
                            else cp.zeros(3*n*n, dtype=cp.float64))
             self._magnetic = MagneticSolver(n, space.lx, space.ly)
             self._stokes = CurlStokes(space, tolerance, linear_solver)
+            self._flux = FluxExecution(3*n*n)
 
     def _field(self, z: Array | cp.ndarray) -> cp.ndarray:
         cp = self._cp
@@ -135,11 +137,32 @@ class CudaLegendreMHD:
         """Total u, v, Bx, By, vorticity and current on the device quadrature grid."""
         return reconstruct(velocity, self.X, self.Y)
 
+    def _contract(self, x: cp.ndarray, field: cp.ndarray, y: cp.ndarray) -> cp.ndarray:
+        """Graph-safe evaluation of x.T @ field @ y with the private BLAS handle."""
+        matmul = self._flux.matmul
+        return matmul(matmul(x.T, field), y)
+
+    def _fluxes(self, velocity: cp.ndarray, gu: cp.ndarray | float = 0.,
+                gv: cp.ndarray | float = 0., background: float = 0.
+                ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+        from ._mhd_stage import weighted_fluxes
+
+        # Evaluate the common y contraction for all three tables in a single GEMM.
+        n = self.space.size
+        matmul = self._flux.matmul
+        u, v, a = matmul(velocity.reshape(3*n, n), self.Y.val.T).reshape(3, n, -1)
+        bx = matmul(matmul(self.X.val, velocity[self.cut:].reshape(n, n)), self.Y.grad.T)
+        return weighted_fluxes(matmul(self.X.val, u), matmul(self.X.val, v), bx, matmul(self.X.grad, a),
+                               self.weight, gu, gv, background)
+
     def nonlinear(self, velocity: cp.ndarray) -> cp.ndarray:
-        return rotation(self.X, self.Y, self.weight, self.sample(velocity))
+        return self.nonlinear_with_lifting(velocity)[0]
 
     def nonlinear_with_lifting(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
-        return self.nonlinear(velocity), 0.
+        return self._flux.run(self._assemble_flux, velocity)
+
+    def _assemble_flux(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
+        return project_fluxes(self.X, self.Y, *self._fluxes(velocity), contract=self._contract), 0.
 
     def _force_load(self, time: float) -> cp.ndarray:
         if self._force_at is None:
@@ -208,6 +231,7 @@ class CudaLegendreMHD:
 
     def close(self) -> None:
         with self._device:
+            self._flux.close()
             self._stokes.reduced.close()
             self._magnetic.clear()
         self._closed = True

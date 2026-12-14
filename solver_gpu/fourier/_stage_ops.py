@@ -20,7 +20,8 @@ from solver.schemes.sdirk3_mrsav import (
 from .._stage_arrays import correct
 from .._stage_summary import StageSummary, checked_stage_records
 from ._nonlinear import _tiled_mhd
-from ._reductions import mhd_divergence, projected_stage_metrics, response_metrics, sav_pairings
+from ._reductions import (mhd_divergence, ns_stage_metrics, mhd_stage_metrics,
+                          response_metrics, sav_pairings)
 from ._stage_band import merge
 
 if TYPE_CHECKING:
@@ -31,7 +32,7 @@ _MHD_STAGE_POINTS = 1 << 24
 
 
 def _large_mhd(model: _Periodic) -> bool:
-    return model._projected and model.space.nx*model.space.ny >= _MHD_STAGE_POINTS
+    return model._is_mhd and model.space.nx*model.space.ny >= _MHD_STAGE_POINTS
 
 
 @cache
@@ -56,22 +57,22 @@ def response_checks(model: _Periodic, z: cp.ndarray, p: cp.ndarray, rhs: cp.ndar
     """Per-RHS full shifted equation and complete physical divergence checks."""
     ops = model._ops
     defect, load_max, vmax = response_metrics(
-        z, p, rhs, model._damping, ops.kx, ops.ky, mass, viscosity, projected=model._projected,
+        z, p, rhs, model._damping, ops.kx, ops.ky, mass, viscosity, is_mhd=model._is_mhd,
     )
     residual = defect/(1+load_max)
     if z.shape[0] > 1 and _large_mhd(model):
         # Use the same two-field plan as the combined stage; do not retain a four-field workspace.
-        physical = cp.stack([cp.max(ops.physical_max(ops.divergence(column), overwrite=True)) for column in z])
+        physical = cp.stack([cp.max(ops.physical_max(ops.coordinate_divergence(column), overwrite=True)) for column in z])
     else:
-        div = ops.physical_max(ops.divergence(z), overwrite=True)
-        physical = cp.max(div, axis=1) if model._projected else div
-    if not model._projected:
+        div = ops.physical_max(ops.coordinate_divergence(z), overwrite=True)
+        physical = cp.max(div, axis=1) if model._is_mhd else div
+    if not model._is_mhd:
         # Below the unscaled tolerance, the scaled inequality holds for any
         # finite physical velocity. Bound the unnormalized FFT intermediates
         # away from overflow; retain the exact physical scale at the boundary.
         safe_mode = np.finfo(np.float64).max/(4*model.space.nx*model.space.ny)
         if not certify_scale or not bool(cp.all((physical <= model.tolerance) & (vmax < safe_mode))):
-            vmax = cp.max(ops.physical_max(z), axis=1)
+            vmax = cp.max(ops.physical_max(ops.expand(z), overwrite=True), axis=1)
     valid = (cp.isfinite(residual) & cp.isfinite(physical) & cp.isfinite(vmax)
              & (residual <= model.tolerance) & (physical <= model.tolerance*(1+vmax)))
     return residual, physical, valid
@@ -108,8 +109,19 @@ class StageOps:
         return dt, combine(*zip(weights, self._forces, strict=True))
 
     def pack_loads(self, rhs: tuple[_Term, ...], convection: list[_Term]) -> cp.ndarray:
-        loads = cp.empty((2, *self._model._shape), dtype=cp.complex128)
+        m = self._model
         previous, force, *diffusion = rhs
+        if not m._is_mhd:
+            # Only the mass and diffusion terms are transverse. The pressure
+            # needs the entire force and convection, including their gradients.
+            loads = cp.empty((2, *m._cartesian), dtype=cp.complex128)
+            z = combine(previous, *diffusion) if diffusion else previous[1]
+            m._ops.expand(z, out=loads[0])
+            if not self._zero_force:
+                combine((1., loads[0]), force, out=loads[0])
+            combine(*convection, out=loads[1])
+            return loads
+        loads = cp.empty((2, *m._shape), dtype=cp.complex128)
         full = (previous,) if self._zero_force else (previous, force)
         if self._band is None:
             combine(*full, *diffusion, out=loads[0])
@@ -124,7 +136,7 @@ class StageOps:
 
     def solve_stage(self, loads: cp.ndarray, *, shift: float) -> _DeviceResponses:
         m = self._model
-        z, p = m._ops.response(loads, m._damping, mass=1., viscosity=shift, projected=m._projected)
+        z, p = m._ops.response(loads, m._damping, mass=1., viscosity=shift, is_mhd=m._is_mhd)
         checks = response_checks(m, z, p, loads, 1., shift, certify_scale=True)
         return _DeviceResponses(_DeviceLoads(loads[0], loads[1], checks), z[0], z[1], p[0], p[1])
 
@@ -132,13 +144,16 @@ class StageOps:
         combine(*terms, out=out)
 
     def work(self, load: cp.ndarray, velocity: cp.ndarray, lifting: float) -> cp.ndarray:
-        return self._model._ops.inner(load, velocity)
+        ops = self._model._ops
+        return ops.inner(load if self._model._is_mhd else ops.encode(load), velocity)
 
     def correct(self, predictor: cp.ndarray, dt: float, d: float, rhs: cp.ndarray,
                 solved: _DeviceResponses, lifting: float) -> _DeviceCorrection:
         space = self._model.space
+        ops = self._model._ops
         alpha, beta, load_squared, response_squared = sav_pairings(
             solved.loads.convection, solved.v, solved.w, space.nx, space.area,
+            ns_waves=None if self._model._is_mhd else (ops.kx, ops.ky),
         )
         return correct(predictor, dt, d, rhs, alpha, beta, cp.sqrt(load_squared*response_squared))
 
@@ -150,26 +165,24 @@ class StageOps:
         if self._band is not None:
             divergence, cont = mhd_divergence(velocity, ops.kx, ops.ky)
         else:
-            divergence = ops.divergence(velocity)
+            divergence = ops.coordinate_divergence(velocity)
             cont = cp.max(cp.abs(divergence))
         physical = cp.atleast_1d(ops.physical_max(divergence, overwrite=True))
         del divergence
         div = cp.max(physical)
         con = loads.convection
-        if m._projected:
-            linear, mom, vmax = projected_stage_metrics(
+        if m._is_mhd:
+            linear, mom, vmax = mhd_stage_metrics(
                 velocity, loads.rhs, con, m._damping, shift, response, band=self._band,
             )
         else:
-            linear = m._damping*velocity
-            defect = combine((1., velocity), (shift, linear), (dt, ops.gradient(pressure)),
-                             (-1., loads.rhs), (response, con))
-            mom = cp.max(cp.abs(defect))/(1+cp.max(cp.abs(loads.rhs))+cp.abs(response)*cp.max(cp.abs(con)))
-            vmax = cp.max(cp.abs(velocity))
+            linear, mom, vmax = ns_stage_metrics(
+                velocity, pressure, loads.rhs, con, m._damping, ops.kx, ops.ky, shift, dt, response,
+            )
         ok = (correction.valid & cp.isfinite(mom) & cp.isfinite(div) & cp.isfinite(cont)
               & cp.isfinite(scalar_residual) & (mom <= _STAGE_TOLERANCE)
               & (scalar_residual <= _STAGE_TOLERANCE) & (cont <= _STAGE_TOLERANCE*(1+vmax)))
-        if m._projected:
+        if m._is_mhd:
             ok &= div <= m.tolerance*(1+vmax)
         res, resp_div, resp_ok = loads.checks
         summary = StageSummary(

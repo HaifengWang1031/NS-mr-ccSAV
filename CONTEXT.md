@@ -1,5 +1,16 @@
 ## 当前能力索引（2026-11-04 文档核对）
 
+2026-12-14 [强无散对流优化](docs/validation.md#spectral-flux)。双周期 NS 用两次标量逆变换和
+三次正变换求完整动量载荷。矩形无散 NS 预计算固定顶盖自对流，双强无散 MHD 用无迹应力、
+感应通量和磁牵引功。CUDA 复用固定形状的通量图，大规模静壁 NS 保留奇偶反射路径。
+周期 MHD 继续使用已有通量，混合谱保持一般反对称形式。见[复现方法](tools/README.md#spectral-flux)。
+
+2026-12-14 [双周期 Fourier](docs/fourier.md) 的 NS、电阻 MHD 和受迫 MHD 在 CPU 与 CUDA
+统一使用单复系数无散基。每个场的零模以实部、虚部分别保存两个均值。`model.vector(state)`
+返回横向坐标，CPU 端用 `model.basis.expand` 恢复分量谱。NS 保留外力与对流的梯度部分以恢复
+阶段压力。MHD 保留双场完整散度检查和空压力。两层 QG、通道及其余空间模型保持各自的表示。
+新记录标识 `transverse_complex_v1`，历史记录保留原身份。见[配对验证](docs/validation.md#fourier-single)。
+
 2026-12-14 增加 [Fourier–Legendre 双强无散通道 MHD](docs/fourier-legendre-mhd.md)。
 流向周期，静止无滑移平壁施加固定余弦法向磁场，单独保留压降驱动的平均流。
 速度和磁场由旋度构造，按波数预对角化。CPU 及可选 CUDA 共用三阶 SAV 和联合 PI。
@@ -181,7 +192,7 @@ SuperLU新增auto/mmd/metis排序，auto对不少于20000未知量的系统使�
 
 2026-10-04 一阶扩展：用户确认经典 IMEX Euler 与 IMEX Euler-mr-ccSAV，新增 scheme=imex_euler/imex_euler_mrsav；显式旧时刻对流/外力，隐式黏性与压力，单阶段。SAV 固定 G=1-r、Q=1，两个同矩阵右端后直接求唯一线性标量解；默认 r0=0、gamma>=0。复用四模型接口，固定/给定步长及公开 MAC/周期/Channel 运行保存分析。注册表提供阶段数/容量/阶数，单阶段 HDF5 容量1，Euler 压力标记 euler_step_multiplier_mean_zero。旧四格式及默认研究组不变；本次不含一阶自适应，后续需独立 step doubling。见 docs/imex-euler.md。
 2026-10-04 Channel：用户确认纯 MAC 的流向周期、上下壁面 u=v=0 模型。`solver/channel` 独立实现，u 保留 `(ny,nx+1)` 重复周期末列，仅 nx 列参与自由度和内积；v 为 `(ny+1,nx)` 且壁面行零。复用 DirectStokes（仅输入类型改为公共算子协议）、四格式和 I/PI；允许非零平均流与定常均值驱动力，压力仅全局零均值。专属 `experiments/channel_ns` 管理运行与只读分析。按规划先完成直接后端，再增加同一二阶 MAC 离散的可选 FFT 带状后端：保留全部模式和交错差分相位，零波数仅固定压力均值。默认 backend=direct，可选 fft。见 docs/channel.md；旧 MAC/Legendre/Fourier 语义及调用方式保持不变。
-2026-10-04 周期扩展：用户确认在保持既有求解器使用方式的前提下实现二维双周期 Fourier–Leray 后端。`solver/fourier` 独立实现，复用四套时间格式和 I/PI 控制；公开 State/Stage 为实数 collocated `(ny,nx)` 场，内部为 forward-normalized rFFT 系数，严格 2/3 频带、压力零均值、瞬态保留速度均值、定常零均值兼容性检查。`experiments/periodic_ns` 独立计算/存储/分析及短时验证，不扩展旧 MAC workflow 的布局假设。详见 docs/fourier.md；原 MAC/Legendre 数值公式、数组及旧实验参数不改。
+2026-10-04 周期扩展的初版采用二维双周期 Fourier–Leray 后端。`solver/fourier` 独立实现，复用当时四套时间格式和 I/PI 控制。公开 State/Stage 为实数 collocated `(ny,nx)` 场，内部为 forward-normalized rFFT 系数，严格 2/3 频带、压力零均值、瞬态保留速度均值、定常零均值兼容性检查。`experiments/periodic_ns` 独立计算/存储/分析及短时验证，不扩展旧 MAC workflow 的布局假设。现行坐标见 [双周期 Fourier](docs/fourier.md)。原 MAC/Legendre 数值公式、数组及旧实验参数不改。
 
 2026-10-04 自适应终点对齐：按用户要求，最后一步取 `initial.t+T-current.t`，成功接受后状态、时间记录、终点快照及回调均严格使用 `initial.t+T`。这个终点对齐步允许小于 `min_step`，包括浮点舍入级余量；仍执行原有阶段求解与速度/标量误差检验。普通步及内部严格输出节点的最小步长规则不改；此前“任何实际试步不得小于 min_step”的约定仅对终点对齐增加这一例外。
 

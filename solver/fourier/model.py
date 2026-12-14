@@ -1,7 +1,7 @@
 """Periodic Fourier model behind the unchanged SDIRK/mr-ccSAV model seam.
 
-State and exported Stage pressure are real samples. Internal velocities, forces,
-nonlinear loads and raw pressure multipliers are forward-normalized coefficients.
+State and exported Stage pressure are real samples. Each velocity has a
+single transverse coordinate. Forces and convection have two Cartesian components.
 Loads remain unprojected so the full velocity-pressure stage equation is checked.
 max_abs is a modal infinity norm; physical divergence uses inverse FFT separately.
 """
@@ -9,11 +9,30 @@ from collections.abc import Callable, Sequence
 
 import numpy as np
 import pyfftw
+from numba import njit
+from numpy.typing import NDArray
 
 from ..core import Stage, State
 from ..model import SolveResult
-from .space import ComplexArray, FourierSpace
+from ..momentum import Momentum
+from .space import ComplexArray, FourierSpace, RealArray
 from .stokes import FourierSolution, FourierStokes
+
+
+@njit(cache=True)
+def _flux_divergence(flux: ComplexArray, kx: RealArray, ky: RealArray,
+                     mask: NDArray[np.bool_], scale: float) -> ComplexArray:
+    """Normalize and filter the three flux spectra while differentiating them."""
+    result = np.empty((2, *kx.shape), dtype=np.complex128)
+    for j in range(kx.shape[0]):
+        for i in range(kx.shape[1]):
+            weight = scale*mask[j, i]
+            xx = weight*flux[0, j, i]
+            xy = weight*flux[1, j, i]
+            yy = weight*flux[2, j, i]
+            result[0, j, i] = 1j*(kx[j, i]*xx + ky[j, i]*xy)
+            result[1, j, i] = 1j*(kx[j, i]*xy + ky[j, i]*yy)
+    return result
 
 
 class FourierModel:
@@ -25,25 +44,38 @@ class FourierModel:
         self.space = space
         self.nu = nu
         self.backend = FourierStokes(space, tolerance)
+        self.basis = self.backend.basis
         self._force = force
         self.force: Callable[[float], ComplexArray] = self._evaluate_force
 
     def zero_velocity(self) -> ComplexArray:
-        return np.zeros((2, *self.space.spectral_shape), dtype=complex)
+        return np.zeros(self.basis.shape, dtype=complex)
+
+    def stage_momentum(self) -> Momentum:
+        return _FourierMomentum(self)
 
     def _evaluate_force(self, t: float) -> ComplexArray:
-        return self.zero_velocity() if self._force is None else self.space.check_velocity(self._force(t))
+        if self._force is None:
+            return np.zeros((2, *self.space.spectral_shape), dtype=complex)
+        return self.space.check_velocity(self._force(t))
 
     def vector(self, state: State) -> ComplexArray:
-        return self.space.velocity(state.u, state.v, project=False)
+        raw = self.space.velocity(state.u, state.v, project=False)
+        return self.basis.compress(raw, tolerance=self.backend.tolerance)
 
     def state(self, t: float, velocity: ComplexArray, r: float = 0.) -> State:
-        values = self.space.to_physical(self.space.check_velocity(velocity))
+        if velocity.shape == (2, *self.space.spectral_shape):
+            velocity = self.basis.compress(velocity, tolerance=self.backend.tolerance)
+        if velocity.shape != self.basis.shape:
+            raise ValueError('Expected one NS field')
+        values = self.space._to_physical(self.basis.expand(velocity), overwrite=True)
         return State(t, values[0], values[1], r)
 
     def combine(self, *terms: tuple[float, ComplexArray]) -> ComplexArray:
         total = np.zeros_like(terms[0][1], dtype=complex)
         for coefficient, value in terms:
+            if value.shape != total.shape:
+                raise ValueError('Cannot combine different Fourier layouts')
             total += coefficient*value
         return total
 
@@ -54,7 +86,7 @@ class FourierModel:
         return self.space.gradient(pressure)
 
     def apply_D(self, velocity: ComplexArray) -> ComplexArray:
-        return self.space.divergence(velocity)
+        return self.space.divergence(self.basis._expand(velocity))
 
     def max_abs(self, field: ComplexArray) -> float:
         return float(np.max(np.abs(field)))
@@ -66,9 +98,25 @@ class FourierModel:
         return float(np.max(np.abs(self.space.to_physical(self.apply_D(velocity)))))
 
     def stage_divergences(self, velocity: ComplexArray) -> tuple[float, float]:
-        return self.physical_divergence_inf(velocity), self.max_abs(self.apply_D(velocity))
+        divergence = self.apply_D(velocity)
+        return float(np.max(np.abs(self.space.to_physical(divergence)))), self.max_abs(divergence)
 
     def nonlinear(self, velocity: ComplexArray) -> ComplexArray:
+        """For transverse velocities, div(u ⊗ u) retains the entire pressure load."""
+        if velocity.shape != self.basis.shape:
+            raise ValueError('Expected one NS field')
+        s = self.space
+        u, v = s._to_physical(self.basis.expand(velocity), overwrite=True)
+        products = pyfftw.empty_aligned((3, *s.shape), dtype=np.float64)
+        np.multiply(u, u, out=products[0])
+        np.multiply(u, v, out=products[1])
+        np.multiply(v, v, out=products[2])
+        del u, v
+        modes = s._forward(products, normalize=False)
+        del products
+        return _flux_divergence(modes, s.kx, s.ky, s.mask, 1./(s.nx*s.ny))
+
+    def cartesian_nonlinear(self, velocity: ComplexArray) -> ComplexArray:
         """Strictly dealiased skew convection in rotational form.
 
         Keep the kinetic-energy gradient for the pressure solve and the
@@ -101,11 +149,11 @@ class FourierModel:
         return self.nonlinear(velocity), 0.
 
     def solve(self, rhs: ComplexArray, *, mass: float, viscosity: float) -> FourierSolution:
-        return self.backend.solve(rhs, mass=mass, viscosity=viscosity)
+        return self.backend.solve_coordinates([rhs], mass=mass, viscosity=viscosity)[0]
 
     def solve_columns(self, columns: Sequence[ComplexArray], *, mass: float,
                       viscosity: float) -> list[SolveResult]:
-        return list(self.backend.solve_columns(columns, mass=mass, viscosity=viscosity))
+        return list(self.backend.solve_coordinates(columns, mass=mass, viscosity=viscosity))
 
     def stage(self, pressure: ComplexArray, residual: float, divergence_inf: float,
               r: float = 0., candidates: Sequence[float] = (),
@@ -118,10 +166,28 @@ class FourierModel:
         z = self.vector(state)
         kinetic = .5*self.inner(z, z)
         h1 = self.inner(z, self.apply_K(z))
-        curl = 1j*(self.space.kx*z[1]-self.space.ky*z[0])
+        full = self.basis._expand(z)
+        curl = 1j*(self.space.kx*full[1]-self.space.ky*full[0])
         return {'kinetic': kinetic, 'modified_energy': kinetic+.5*(state.r-1)**2,
                 'h1_seminorm_squared': h1, 'r': state.r,
                 'divergence_inf': self.physical_divergence_inf(z),
-                'mean_u': float(z[0, 0, 0].real), 'mean_v': float(z[1, 0, 0].real),
-                'power': self.inner(self.force(state.t), z), 'dissipation': self.nu*h1,
+                'mean_u': float(z[0, 0, 0].real), 'mean_v': float(z[0, 0, 0].imag),
+                'power': self.inner(self.force(state.t), full), 'dissipation': self.nu*h1,
                 'enstrophy': .5*self.space.inner(curl, curl)}
+
+
+class _FourierMomentum(Momentum):
+    """Map transverse velocities to Cartesian loads and back at the Stokes solve."""
+
+    def __init__(self, model: FourierModel) -> None:
+        super().__init__(model)
+        self.ns = model
+
+    def mass(self, velocity: ComplexArray) -> ComplexArray:
+        return self.ns.basis._expand(velocity)
+
+    def linear(self, velocity: ComplexArray) -> ComplexArray:
+        return self.ns.apply_K(self.mass(velocity))
+
+    def pair(self, load: ComplexArray, velocity: ComplexArray) -> float:
+        return self.ns.inner(self.ns.basis._encode(load), velocity)

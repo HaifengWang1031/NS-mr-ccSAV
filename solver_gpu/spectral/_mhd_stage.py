@@ -20,6 +20,25 @@ if TYPE_CHECKING:
     from .mhd import CudaLegendreMHD
 
 
+# Fuse the fixed lifts, the three quadratic products and their Gauss weighting.
+# The magnetic y input is the positive derivative of a, so negate it here.
+weighted_fluxes = cp.ElementwiseKernel(
+    'float64 uh, float64 vh, float64 bx, float64 ax, float64 weight, '
+    'float64 gu, float64 gv, float64 background',
+    'float64 normal, float64 shear, float64 emf',
+    '''
+    const double u = uh + gu, v = vh + gv, by = background - ax;
+    normal = .5 * weight * (u*u - v*v - bx*bx + ax*(ax - 2.*background));
+    shear = weight * (u*v - bx*by);
+    emf = weight * (u*by - v*bx);
+    ''', 'legendre_mhd_weighted_fluxes',
+)
+lid_volume_work = cp.ElementwiseKernel(
+    'float64 normal, float64 shear, float64 dn, float64 ds', 'float64 out',
+    'out = normal*dn + shear*ds;', 'legendre_mhd_lid_volume_work',
+)
+
+
 class _PendingStage(NamedTuple):
     pressure: cp.ndarray
     metrics: cp.ndarray

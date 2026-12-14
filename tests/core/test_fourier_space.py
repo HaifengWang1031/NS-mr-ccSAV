@@ -32,6 +32,7 @@ def test_strict_cutoff_and_invalid_spectral_load():
     z = s.velocity(np.cos(6*s.x)+np.cos(5*s.x), np.zeros(s.shape), project=False)
     np.testing.assert_allclose(s.to_physical(z)[0], np.cos(5*s.x), atol=1e-14)
     assert not s.mask[:, 6].any() and not s.mask[5].any()
+    assert s.metadata()['coefficient_layout'] == 'transverse_complex_v1'
     assert s.metadata()['retained_full_modes'] == 11*9
     s.check_velocity(z)
     z[0, 0, 6] = 1.

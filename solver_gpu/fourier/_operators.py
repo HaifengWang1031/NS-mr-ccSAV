@@ -41,29 +41,48 @@ _DIVERGENCE = cp.ElementwiseKernel(
        out = complex<double>(-dot.imag(), dot.real());''', 'fourier_divergence',
     options=('--fmad=false',),
 )
+_ENCODE = cp.ElementwiseKernel(
+    'complex128 x, complex128 y, float64 kx, float64 ky, float64 inv2', 'complex128 z',
+    """const auto t = (kx*y-ky*x)*sqrt(inv2);
+       z = inv2 == 0. ? complex<double>(x.real(), y.real()) : complex<double>(t.imag(), -t.real());""",
+    'fourier_encode', options=('--fmad=false',),
+)
+_DECODE = cp.ElementwiseKernel(
+    'complex128 z, float64 kx, float64 ky, float64 inv2', 'complex128 x, complex128 y',
+    """const complex<double> iz(-z.imag(), z.real());
+       x = inv2 == 0. ? complex<double>(z.real(), 0.) : (-ky*sqrt(inv2))*iz;
+       y = inv2 == 0. ? complex<double>(z.imag(), 0.) : ( kx*sqrt(inv2))*iz;""",
+    'fourier_decode', options=('--fmad=false',),
+)
+_TRANSVERSE_DIVERGENCE = cp.ElementwiseKernel(
+    'complex128 z, float64 kx, float64 ky, float64 inv2', 'complex128 out',
+    """const complex<double> iz(-z.imag(), z.real());
+       const auto x = (-ky*sqrt(inv2))*iz;
+       const auto y = ( kx*sqrt(inv2))*iz;
+       const auto dot = kx*x+ky*y;
+       out = complex<double>(-dot.imag(), dot.real());""",
+    'fourier_transverse_divergence', options=('--fmad=false',),
+)
 _STOKES = cp.ElementwiseKernel(
     'complex128 u, complex128 v, float64 kx, float64 ky, float64 inverse, '
     'bool retained, float64 damping, float64 mass, float64 viscosity',
-    'complex128 x, complex128 y, complex128 p',
-    '''const complex<double> zero(0., 0.);
+    'complex128 z, complex128 p',
+    """const complex<double> zero(0., 0.);
        const bool mean = kx == 0. && ky == 0.;
        if (!retained || (mean && mass == 0.)) {
-           x = y = p = zero;
+           z = p = zero;
        } else {
            const double diagonal = mass + viscosity * damping;
            if (mean) {
                p = zero;
-               x = complex<double>(u.real() / diagonal, u.imag() / diagonal);
-               y = complex<double>(v.real() / diagonal, v.imag() / diagonal);
+               z = complex<double>(u.real()/diagonal, v.real()/diagonal);
            } else {
-               const auto longitudinal = (kx * u + ky * v) * inverse;
+               const auto longitudinal = (kx*u+ky*v)*inverse;
                p = complex<double>(longitudinal.imag(), -longitudinal.real());
-               const auto fx = u - kx * longitudinal;
-               const auto fy = v - ky * longitudinal;
-               x = complex<double>(fx.real() / diagonal, fx.imag() / diagonal);
-               y = complex<double>(fy.real() / diagonal, fy.imag() / diagonal);
+               const auto t = (kx*v-ky*u)*sqrt(inverse);
+               z = complex<double>(t.imag()/diagonal, -t.real()/diagonal);
            }
-       }''', 'fourier_stokes_response', options=('--fmad=false',),
+       }""", 'fourier_stokes_response', options=('--fmad=false',),
 )
 _SHIFTED = cp.ElementwiseKernel(
     'complex128 rhs, bool retained, float64 damping, float64 mass, float64 viscosity',
@@ -97,11 +116,17 @@ class Operators:
         """Use destructive C2R only for scratch that the caller will not read again."""
         return irfft2(z, s=self.space.shape, norm='forward', overwrite_x=overwrite)
 
-    def validate(self, z: cp.ndarray) -> None:
+    def validate(self, z: cp.ndarray, *, coordinates: bool = False) -> None:
         """Validate each vector field, including the conjugate pairs on kx=0."""
         status = _BAND_STATUS(z, self.mask)
-        column = z[..., 0]
-        error = _PAIR_ERROR(column, column[..., self._mirror], axis=(-2, -1))
+        # Two real means share the complex origin in a coordinate field.
+        if coordinates:
+            column = z[..., 1:, 0]
+            mirror = column[..., ::-1]
+        else:
+            column = z[..., 0]
+            mirror = column[..., self._mirror]
+        error = _PAIR_ERROR(column, mirror, axis=(-2, -1))
         scale = _MODE_MAX(z, axis=(-3, -2, -1))
         # The CPU tolerance scales with both components, separately for each field.
         status = int(status | (4 * cp.any(error > 1e-12 * (1. + scale))))
@@ -112,7 +137,31 @@ class Operators:
         if status & 4:
             raise ValueError('Coefficients do not represent a real periodic velocity')
 
+    def encode(self, full: cp.ndarray) -> cp.ndarray:
+        z = _ENCODE(full[..., 0, :, :], full[..., 1, :, :], self.kx, self.ky, self.inverse_k2)
+        return z[..., None, :, :]
+
+    def compress(self, full: cp.ndarray, tolerance: float) -> cp.ndarray:
+        self.validate(full)
+        div = self.physical_max(self.divergence(full), overwrite=True)
+        scale = _MODE_MAX(full, axis=(-3, -2, -1))
+        if not bool(cp.all(cp.isfinite(div) & (div <= tolerance*(1+scale)))):
+            raise ValueError('Expected divergence free Fourier fields')
+        return self.encode(full)
+
+    def expand(self, z: cp.ndarray, *, out: cp.ndarray | None = None) -> cp.ndarray:
+        width = z.shape[-1]
+        full = out if out is not None else cp.empty((*z.shape[:-3], 2, *z.shape[-2:]), dtype=cp.complex128)
+        _DECODE(z[..., 0, :, :], self.kx[:, :width], self.ky, self.inverse_k2[:, :width],
+                full[..., 0, :, :], full[..., 1, :, :])
+        return full
+
+    def coordinate_divergence(self, z: cp.ndarray) -> cp.ndarray:
+        return _TRANSVERSE_DIVERGENCE(z[..., 0, :, :], self.kx, self.ky, self.inverse_k2)
+
     def inner(self, a: cp.ndarray, b: cp.ndarray) -> cp.ndarray:
+        if a.shape != b.shape:
+            raise ValueError('Cannot pair different Fourier layouts')
         return parseval_inner(a, b, self.space.nx, self.space.area)
 
     def gradient(self, p: cp.ndarray) -> cp.ndarray:
@@ -127,14 +176,14 @@ class Operators:
         return physical_absmax(self.to_physical(z, overwrite=overwrite))
 
     def response(self, rhs: cp.ndarray, damping: cp.ndarray, *, mass: float, viscosity: float,
-                 projected: bool) -> tuple[cp.ndarray, cp.ndarray]:
-        if projected:
-            # MHD already uses projected loads; there is no pressure block.
+                 is_mhd: bool) -> tuple[cp.ndarray, cp.ndarray]:
+        if is_mhd:
+            # MHD loads are transverse coordinates. There is no pressure block.
             velocity = _SHIFTED(rhs, self.mask, damping, mass, viscosity)
             return velocity, cp.empty((rhs.shape[0], 0), dtype=cp.complex128)
 
-        velocity = cp.empty(rhs.shape, dtype=cp.complex128)
+        velocity = cp.empty((rhs.shape[0], 1, *self.space.spectral_shape), dtype=cp.complex128)
         pressure = cp.empty((rhs.shape[0], *self.space.spectral_shape), dtype=cp.complex128)
         _STOKES(rhs[:, 0], rhs[:, 1], self.kx, self.ky, self.inverse_k2, self.mask,
-                damping, mass, viscosity, velocity[:, 0], velocity[:, 1], pressure)
+                damping, mass, viscosity, velocity[:, 0], pressure)
         return velocity, pressure

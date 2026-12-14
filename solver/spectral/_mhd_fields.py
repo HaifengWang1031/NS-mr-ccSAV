@@ -1,12 +1,15 @@
 """Tensor contractions for planar MHD, indexed [x, y] in modes and at nodes."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 from numpy.polynomial.legendre import legder, legvander
 
 from .assembly import Array
+
+Contraction = Callable[[Array, Array, Array], Array]
 
 
 @dataclass(frozen=True)
@@ -29,15 +32,18 @@ class Axis:
                    polys @ (d @ derivative))
 
 
-def reconstruct(z: Array, X: Axis, Y: Axis) -> tuple[Array, ...]:
-    """Velocity, magnetic field, vorticity and current on the tensor grid."""
+def reconstruct(z: Array, X: Axis, Y: Axis, *, curls: bool = True) -> tuple[Array, ...]:
+    """Sample u, v, Bx, By. Diagnostics also need vorticity and current."""
     n = X.val.shape[1]
     u, v, a = z.reshape(3, n, n)
-    potential = X.val @ a
-    omega = X.grad @ v @ Y.val.T - X.val @ u @ Y.grad.T
-    current = -X.second @ a @ Y.val.T - potential @ Y.second.T
-    return (X.val @ u @ Y.val.T, X.val @ v @ Y.val.T,
-            potential @ Y.grad.T, -X.grad @ a @ Y.val.T, omega, current)
+    horizontal, potential = X.val @ u, X.val @ a
+    fields = (horizontal @ Y.val.T, X.val @ v @ Y.val.T,
+              potential @ Y.grad.T, -(X.grad @ a @ Y.val.T))
+    if not curls:
+        return fields
+    omega = X.grad @ v @ Y.val.T - horizontal @ Y.grad.T
+    current = -(X.second @ a @ Y.val.T + potential @ Y.second.T)
+    return (*fields, omega, current)
 
 
 def magnetic_divergence(a: Array, X: Axis, Y: Axis) -> Array:
@@ -52,12 +58,37 @@ def weak_load(X: Axis, Y: Axis, w: Array, fx: Array, fy: Array, gx: Array, gy: A
                      X.val.T @ (w*gx) @ Y.grad - X.grad.T @ (w*gy) @ Y.val)).ravel()
 
 
-def rotation(X: Axis, Y: Axis, w: Array, fields: tuple[Array, ...]) -> Array:
-    """Use one quadrature for Lorentz work and the opposite induction work."""
-    u, v, bx, by, omega, j = fields
-    emf = w*(u*by-v*bx)
-    mx = X.val.T @ (w*(-omega*v+j*by)) @ Y.val
-    my = X.val.T @ (w*(omega*u-j*bx)) @ Y.val
-    # -(u x B, curl C) with C = curl(phi_i phi_j), curl C = -Delta(phi_i phi_j).
-    induction = X.second.T @ emf @ Y.val + X.val.T @ emf @ Y.second
-    return np.stack((mx, my, induction)).ravel()
+def weighted_fluxes(z: Array, X: Axis, Y: Axis, w: Array,
+                    lift: tuple[Array, Array, Array] | None = None,
+                    background: float = 0.) -> tuple[Array, Array, Array]:
+    """The two independent entries of the traceless stress and the EMF."""
+    u, v, bx, by = reconstruct(z, X, Y, curls=False)
+    if lift is not None:
+        u += lift[0]
+        v += lift[1]
+    # Remove the constant background stress before squaring the total field.
+    # Its divergence is zero and its traction against a tangential lid vanishes.
+    normal = .5*w*(u*u-v*v-bx*bx+by*(by+2*background))
+    by += background
+    return normal, w*(u*v-bx*by), w*(u*by-v*bx)
+
+
+def _contract(x: Array, field: Array, y: Array) -> Array:
+    return x.T @ field @ y
+
+
+def induction_load(X: Axis, Y: Axis, emf: Array, *, contract: Contraction = _contract) -> Array:
+    """Test weighted EMF against Delta(phi_i phi_j), retaining the natural E_z condition."""
+    return contract(X.second, emf, Y.val) + contract(X.val, emf, Y.second)
+
+
+def project_fluxes(X: Axis, Y: Axis, normal: Array, shear: Array, emf: Array, *,
+                   contract: Contraction = _contract) -> Array:
+    """For solenoidal U and B, div(T) equals the full rotational momentum force.
+
+    T = U⊗U − B⊗B − (|U|² − |B|²)I/2. Keeping its isotropic correction
+    preserves the pressure gradient on all homogeneous vector test functions.
+    """
+    mx = -(contract(X.grad, normal, Y.val) + contract(X.val, shear, Y.grad))
+    my = contract(X.val, normal, Y.grad) - contract(X.grad, shear, Y.val)
+    return np.stack((mx, my, induction_load(X, Y, emf, contract=contract))).ravel()
