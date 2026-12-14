@@ -7,6 +7,29 @@ from solver.fourier_legendre import ChannelSpace
 from solver.fourier_legendre.modes import Diagonal, Modes
 
 
+def test_high_order_wall_derivative_and_separate_column_failure() -> None:
+    """Compare both fields to ordinary Legendre synthesis at a high wave number."""
+    from solver.fourier_legendre.fields import Transforms
+
+    space = ChannelSpace(1, 512, 307.2)
+    modes = Modes.build(space, 1.)
+    op = Diagonal(space, modes, ratio=1.)
+    fields = Transforms(space, modes, op, 0., 1.)
+    q = np.random.default_rng(910).normal(size=(2, *space.shape))
+    q /= np.linalg.norm(q, axis=(-1, -2), keepdims=True)
+    q[0, 1] = 0.
+    q[1, 0] = 0.
+    for v in q:
+        direct = fields.evaluate(v.ravel(), space.x, space.quadrature[0], modes)
+        np.testing.assert_allclose(fields.sample(v.ravel())[:4], direct[:4], rtol=1.e-11, atol=1.e-11)
+    rhs = q.reshape(2, -1)
+    _, good = op.solve_checked(rhs, 1., 0., 1.e-10)
+    assert good.valid.all() and good.constraint.max() < 5.e-11
+    op.transverse[1, 1] *= .5
+    _, bad = op.solve_checked(rhs, 1., 0., 1.e-10)
+    assert bad.valid.tolist() == [True, False]
+
+
 @pytest.mark.parametrize('n', [128, 129])
 def test_full_dimension_and_energy_orthogonality_after_merging(n: int) -> None:
     space = ChannelSpace(2, n, 2.4)

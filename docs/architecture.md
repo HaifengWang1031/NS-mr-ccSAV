@@ -54,6 +54,8 @@
 2. 通道共用的 [Modes.build](../solver/fourier_legendre/modes.py) 在法向模态数 $n<128$ 时整块分解，
    $n\ge 128$ 时分别白化奇偶两块，按扩散特征值合并，保留两支和平均模态。
    [CUDA 图](../solver_gpu/fourier_legendre/_diagonal.py) 的同一模态多列右端共用变换表，逐列检查完整散度。
+   高阶法向分量在 Shen 差基中合成和求导，普通 Legendre 势系数仍用于离网求值与帧归档。
+   两种表都计入续算基指纹。更换基后从初值重新计算。
 3. [运行入口](../tools/tearing.py) 管理步长、HDF5 分块和清单。[检查点](../run_support/tearing.py)
    绑定实际模态基和运行身份，保存自然接受态、控制器历史和快照游标。
    [快照归档](../tools/tearing_frames.py) 将模态转为普通 Legendre 系数，按归档策略保留全场。

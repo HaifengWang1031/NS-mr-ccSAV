@@ -144,7 +144,11 @@ def read_run(folder: Path, until: float | None = None) -> tuple[dict[str, Any], 
             factor = {'divergence_inf': h*h, 'magnetic_divergence_inf': h*h,
                       'centerline_velocity': h, 'core_normal_rms': h, 'core_magnetic_energy': h*h}
             history[name] = values[nearest[selection]] / factor.get(name, 1.)
-    return _summary(m, data, kept), history
+    summary = _summary(m, data, kept)
+    summary['compared_until'] = float(history['requested'][-1])
+    end = int(nearest[selection][-1])
+    summary['node_sha256'] = hashlib.sha256(time[:end+1].astype('<f8').tobytes()).hexdigest()
+    return summary, history
 
 
 def _summary(m: dict[str, Any], data: History, kept: int) -> dict[str, Any]:

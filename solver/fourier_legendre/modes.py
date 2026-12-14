@@ -25,9 +25,11 @@ def _energy_modes(mass: Array, weighted_curl: Array, driver: str) -> tuple[Array
 
 
 def _parity_modes(raw: tuple[Array, Array, Array], wave: float, norm: Array,
-                  weight: float, mean_flow: bool, maps: Array, values: Array) -> None:
+                  weight: float, mean_flow: bool, maps: Array, values: Array,
+                  shen: Array, magnetic: bool) -> None:
     """Diagonalize both parity blocks, then merge their eigenmodes in frequency order."""
     maps.fill(0.)
+    shen.fill(0.)
     for parity in (0, 1):
         same, opposite = slice(parity, None, 2), slice(1-parity, None, 2)
         # A derivative flips parity. Only the mean flow uses the axial
@@ -43,9 +45,19 @@ def _parity_modes(raw: tuple[Array, Array, Array], wave: float, norm: Array,
         maps[0, same, axial] = (u@V).T
         maps[1, same, same] = (p@V).T
         maps[2, same, curl] = (j@V).T
+        # Independently project onto b_j=P_j-P_{j+2}. Clamped velocity
+        # potentials use b_j/(2j+3) - b_{j+2}/(2j+7).
+        block = shen[same, same]
+        if magnetic:
+            block[:, :-1] = V.T
+        elif not mean_flow:
+            block[:, :-1] = V.T
+            block[:, 1:] -= V.T
+            block /= 2*np.arange(shen.shape[1])[same]+3
     order = np.argsort(values, kind='stable')
     values[:] = values[order]
     maps[:] = maps[:, order]
+    shen[:] = shen[order]
 
 
 @dataclass(frozen=True)
@@ -55,19 +67,24 @@ class Modes:
     potential: Array
     curl: Array
     eigenvalues: Array
+    # Only one copy of each positive wave, with the mean at index zero.
+    shen: Array | None = None
 
     @classmethod
     def build(cls, space: ChannelSpace, weight: float) -> Modes:
         """Normalize for the integral of |velocity|² + weight*|magnetic perturbation|²."""
         maps = np.empty((3, *space.shape, space.n+4))
         values = np.empty(space.shape)
+        shen = (np.empty((2, space.kmax+1, space.n, space.n+2))
+                if space.n >= 128 else None)
         norm = 2./(2*np.arange(space.n+4)+1)
         for field in range(2):
             for k in range(space.kmax+1):
                 u, p, curl = space.raw(bool(field), k)
-                if space.n >= 128:
+                if shen is not None:
                     _parity_modes((u, p, curl), k*space.kappa, norm, weight if field else 1.,
-                                  field == 0 and k == 0, maps[:, field, k], values[field, k])
+                                  field == 0 and k == 0, maps[:, field, k], values[field, k],
+                                  shen[field, k], bool(field))
                     continue
                 transverse = k*space.kappa*p
                 mass = (u.T*norm)@u+(transverse.T*norm)@transverse
@@ -80,7 +97,7 @@ class Modes:
         s = space.kmax+1
         maps[:, :, s:] = maps[:, :, 1:s]
         values[:, s:] = values[:, 1:s]
-        return cls(maps[0], maps[1], maps[2], values)
+        return cls(maps[0], maps[1], maps[2], values, shen)
 
 
 def apply_rows(vector: Any, maps: Any) -> Any:
@@ -102,10 +119,26 @@ class Diagonal:
         self.axial = xp.asarray(modes.axial)
         # Form transverse coefficients first. Differentiate those coefficients
         # separately from the x derivative of the axial field in every solve.
-        transverse = modes.potential[:, space.partner]*space.signed[None, :, None, None]
+        self.shen = modes.shen is not None
+        if modes.shen is None:
+            transverse = modes.potential[:, space.partner]*space.signed[None, :, None, None]
+            self.dz = xp.asarray(derivative(np.eye(space.n+4)).T)
+        else:
+            # Keep the wall factors through synthesis and differentiation.
+            # b'_j = -(2j+3)P_{j+1}, including the highest retained mode.
+            transverse = np.empty((*space.shape, space.n+2))
+            s = space.kmax+1
+            np.multiply(modes.shen, space.signed[None, :s, None, None], out=transverse[:, :s])
+            np.negative(transverse[:, 1:s], out=transverse[:, s:])
+            self.dz = xp.asarray(-(2.*np.arange(space.n+2)+3))
         transverse[0] *= -1
         self.transverse = xp.asarray(transverse)
-        self.dz = xp.asarray(derivative(np.eye(space.n+4)).T)
+
+    def normal_basis(self, polynomials: Any) -> Any:
+        """Evaluate the same normal-field basis used for the divergence check."""
+        if self.shen:
+            return polynomials[..., :-2]-polynomials[..., 2:]
+        return polynomials
 
     def matmul(self, left: Any, right: Any) -> Any:
         """Dense contractions, overridable by a capture-safe CUDA implementation."""
@@ -118,7 +151,12 @@ class Diagonal:
         q = vectors.reshape(-1, *self.shape)
         paired = q[:, :, self.partner, :]
         dx = self.wave*self.rows(q, self.axial)[:, :, self.partner, :]
-        dz = self.matmul(self.rows(paired, self.transverse), self.dz)
+        normal = self.rows(paired, self.transverse)
+        if self.shen:
+            dz = self.xp.zeros_like(dx)
+            dz[..., 1:-1] = normal*self.dz
+        else:
+            dz = self.matmul(normal, self.dz)
         coefficients = dx+dz
         return coefficients, self.matmul(self.matmul(self.X, coefficients), self.Z.T)
 

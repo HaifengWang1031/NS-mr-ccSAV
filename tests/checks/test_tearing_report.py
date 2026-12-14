@@ -7,7 +7,7 @@ import pytest
 
 from postprocess.tearing_events import compare, events
 from postprocess.tearing_history import read_run
-from tools.report_tearing import report
+from tools.report_tearing import refinement_axis, report
 
 from .test_tearing_run import _run
 
@@ -58,3 +58,18 @@ def test_different_sheet_or_later_island_cannot_pass_refinement() -> None:
     result = compare(first, other, h, shifted, 10.)
     assert not result['passed'] and not result['checks']['sheet_202']['passed']
     assert result['checks']['secondary_depth']['passed']
+    outside = {**h, 'current_peak_y': q*.1}
+    assert not compare(first, events(outside, 10.), h, outside, 10.)['passed']
+
+
+def test_refinement_needs_a_finer_space_or_tighter_controller() -> None:
+    base = {'id': 'a', 'modes': [128, 512], 'rtol': 5.e-5, 'cap': .0125}
+    other = {**base, 'id': 'b'}
+    with pytest.raises(ValueError, match='itself'):
+        refinement_axis(base, base)
+    with pytest.raises(ValueError, match='tighter'):
+        refinement_axis(base, other)
+    with pytest.raises(ValueError, match='single spatial axis'):
+        refinement_axis(base, {**other, 'modes': [192, 768]})
+    assert refinement_axis(base, {**other, 'modes': [128, 768]}) == 'wall'
+    assert refinement_axis(base, {**other, 'rtol': 1.e-5}) == 'time'

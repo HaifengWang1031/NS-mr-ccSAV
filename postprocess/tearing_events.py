@@ -109,10 +109,19 @@ def _sheet_change(a: History, b: History, target: float, period: float) -> dict[
             return dict(passed=False, reason='uncertain half-height crossings')
         samples.append((float(np.interp(target, t[pair], width)), i))
     (v, i), (w, j) = samples
-    radius = min([.65] + [float(h['saddle_spacing'][k])/2 for h, k in ((a, i), (b, j))
-                           if np.isfinite(h['saddle_spacing'][k])])
-    same = (distance(a['current_saddle_x'][i], b['current_saddle_x'][j], period) <= radius
-            and distance(a['current_peak_x'][i], b['current_peak_x'][j], period) <= .65
+    def at(h: History, key: str, index: int) -> float:
+        left, right = h[key][index-1:index+1]
+        d = right-left
+        if key.endswith('_x'):
+            d = (d+.5*period) % period-.5*period
+        t0, t1 = h['time'][index-1:index+1]
+        return float(left+d*(target-t0)/(t1-t0))
+
+    radius = min([.65] + [float(h['saddle_spacing'][k])/2 for h, idx in ((a, i), (b, j))
+                          for k in (idx-1, idx) if np.isfinite(h['saddle_spacing'][k])])
+    same = (distance(at(a, 'current_saddle_x', i), at(b, 'current_saddle_x', j), period) <= radius
+            and distance(at(a, 'current_peak_x', i), at(b, 'current_peak_x', j), period) <= .65
+            and abs(at(a, 'current_peak_y', i)-at(b, 'current_peak_y', j)) <= (v+w)/2
             and np.sign(a['signed_current'][i]) == np.sign(b['signed_current'][j]))
     change = abs(v/w-1.)
     return dict(reference=w, candidate=v, comparable=bool(same), relative=change, limit=.05,

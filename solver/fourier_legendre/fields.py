@@ -20,7 +20,7 @@ class Transforms:
         z, wz = space.quadrature
         self.weights = xp.asarray(wz*(space.length/len(space.x)))
         self.axial = op.axial@op.Z.T
-        self.transverse = op.transverse@op.Z.T
+        self.transverse = op.transverse@op.normal_basis(op.Z).T
         self.curl = xp.asarray(modes.curl)@op.Z.T
         self.potential = xp.asarray(modes.potential[1])
         a, bx, bz = space.background(space.x, z, amplitude)
@@ -29,7 +29,7 @@ class Transforms:
         self.background_energy = weight*space.length*amplitude**2*np.tanh(space.kappa)/(2*space.kappa)
         center = legvander(0., space.n+3).ravel()
         self.mid_axial = op.axial@xp.asarray(center)
-        self.mid_normal = op.transverse[1]@xp.asarray(center)
+        self.mid_normal = op.transverse[1]@op.normal_basis(xp.asarray(center))
         self.mid_lift = xp.asarray(space.background(space.x, np.array([0.]), amplitude)[2].ravel())
 
     def sample(self, vector: Array) -> Fields:

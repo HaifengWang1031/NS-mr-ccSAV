@@ -24,7 +24,7 @@ def screening(summary: dict[str, Any]) -> list[str]:
     """Gate a t=220 event screen, independently of spatial convergence."""
     events_ = summary['events']
     failures = []
-    if summary['time'] < 220. or summary['frames'] < 726:
+    if summary['compared_until'] < 220. or summary['frames'] < 726:
         failures.append('incomplete event window')
     if summary['cap'] is None or summary['cap'] > 1.6/summary['modes'][0]:
         failures.append('step cap')
@@ -43,6 +43,25 @@ def screening(summary: dict[str, Any]) -> list[str]:
     return failures
 
 
+def refinement_axis(old: dict[str, Any], new: dict[str, Any]) -> str:
+    """Require a genuinely finer space or a distinct, tighter time grid."""
+    if old['id'] == new['id']:
+        raise ValueError('Cannot compare a run to itself for refinement')
+    k, n = old['modes']
+    new_k, new_n = new['modes']
+    if old['modes'] == new['modes']:
+        if (new['rtol'] > old['rtol'] or new['cap'] > old['cap']
+                or (new['rtol'], new['cap']) == (old['rtol'], old['cap'])):
+            raise ValueError('Expected tighter time controls')
+        return 'time'
+    if old['rtol'] == new['rtol']:
+        if k == new_k and new_n > n and old['cap'] == new['cap']:
+            return 'wall'
+        if n == new_n and new_k > k and new['cap'] <= old['cap']:
+            return 'periodic'
+    raise ValueError('Expected refinement along a single spatial axis at the same time level')
+
+
 def report(folder: Path, output: Path, *, until: float | None = None,
            previous: Path | None = None, gate: str = 'integrity') -> dict[str, Any]:
     """Write the measured history even when a refinement test fails."""
@@ -57,8 +76,15 @@ def report(folder: Path, output: Path, *, until: float | None = None,
             raise ValueError('Inconsistent comparison requests')
         delta = compare(baseline['events'], summary['events'], old, history, 2*np.pi/summary['physical']['k'])
         summary['comparison'] = dict(previous=baseline['id'], **delta)
-        if gate == 'refinement' and not delta['passed']:
-            failures.append('refinement')
+        if gate == 'refinement':
+            failures.extend('previous: '+issue for issue in screening(baseline))
+            if not failures:
+                axis = refinement_axis(baseline, summary)
+                summary['comparison']['axis'] = axis
+                if axis == 'time' and summary['node_sha256'] == baseline['node_sha256']:
+                    failures.append('unchanged time grid')
+            if not delta['passed']:
+                failures.append('refinement')
     elif gate == 'refinement':
         raise ValueError('Specify the previous trajectory for a refinement gate')
     summary.update(gate=gate, failures=failures, passed=not failures)

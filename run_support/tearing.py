@@ -25,7 +25,10 @@ _FORMAT = 'tearing-modal-v1'
 def basis_digest(cpu: Any) -> str:
     """Bind modal coefficients to their actual basis, including SVD signs."""
     result = sha256()
-    for name in ('axial', 'potential', 'curl', 'eigenvalues'):
+    names: tuple[str, ...] = ('axial', 'potential', 'curl', 'eigenvalues')
+    if cpu.modes.shen is not None:
+        names += ('shen',)
+    for name in names:
         array = getattr(cpu.modes, name)
         result.update(f'{name}:{array.dtype.str}:{array.shape}\n'.encode())
         if array.flags.c_contiguous:

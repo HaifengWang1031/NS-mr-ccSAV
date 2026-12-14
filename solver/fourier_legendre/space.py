@@ -105,5 +105,11 @@ class ChannelSpace:
         p = wall_basis(self.n, clamped=not (mean or magnetic))
         if mean:
             return p, np.zeros_like(p), -derivative(p)
+        if not magnetic and self.n >= 128:
+            # The clamped basis has derivative P_{j+3}-P_{j+1}. Expanding
+            # before differentiating injects roundoff into every lower row.
+            dz = np.eye(self.n+4, self.n, k=-3)-np.eye(self.n+4, self.n, k=-1)
+            dzz = np.eye(self.n+4, self.n, k=-2)*(2*np.arange(self.n)+5)
+            return dz, p, (self.kappa*k)**2*p-dzz
         dz = derivative(p)
         return (-dz if magnetic else dz), p, (self.kappa*k)**2*p-derivative(dz)
