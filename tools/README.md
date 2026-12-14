@@ -59,6 +59,17 @@ uv run --locked python -m tools.report_spectral_flux --before before --after aft
 结果写入 `reports/spectral_flux/pair/comparison.json`。核验内容、限制与实测结果见
 [验证记录](../docs/validation.md#spectral-flux)。
 
+复现 [Legendre 阶段计时](../docs/validation.md#legendre-stage)时，基线检出 `89b7fce`。
+两版分别传入不同的运行编号，沿用上面的只读分析命令。下面给出 H100 中小规模的参数。
+
+```sh
+python -m tools.benchmark_spectral_flux --backend cuda --run-id gpu-stage-final-before \
+    --cases legendre-ns legendre-ns-lid legendre-mhd legendre-mhd-lid \
+    --legendre-sizes 64 128 256 --repeat 9 --steps 6 --calls 16
+```
+
+整步比较读取 `step_ms`。单独计时的 `nonlinear_ms` 只覆盖对流，未执行移位求解与阶段复核。
+
 ## CUDA FEM
 
 按[环境说明](../docs/fem.md#cuda-fem)安装 `gpu-fem`。在分配到的 GPU 节点执行以下命令。

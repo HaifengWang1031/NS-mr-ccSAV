@@ -1,6 +1,8 @@
 """Device-resident magnetic curl solves in batched Legendre parity blocks."""
 from __future__ import annotations
 
+from collections.abc import Callable
+from operator import matmul as product
 from typing import NamedTuple
 
 import cupy as cp
@@ -81,19 +83,15 @@ class MagneticSolver:
                 or vector.device != self.x.g.device):
             raise ValueError('Expected packed FP64 magnetic fields on the model device')
 
-    def apply_mass(self, vector: cp.ndarray) -> cp.ndarray:
-        """Apply the gradient Gram to one packed field or a batch of rows."""
-        self._validate(vector)
-        a = vector.reshape(-1, self.n, self.n)
-        x, y = self.x, self.y
-        return ((a @ y.g)*x.s[:, None] + (x.g @ a)*y.s).reshape(vector.shape)
-
-    def apply_stiffness(self, vector: cp.ndarray) -> cp.ndarray:
+    def apply_stiffness(self, vector: cp.ndarray, *,
+                        matmul: Callable[[cp.ndarray, cp.ndarray], cp.ndarray] = product) -> cp.ndarray:
         """Apply the Laplacian Gram, using diagonal scaling for the mixed term."""
         self._validate(vector)
-        a = vector.reshape(-1, self.n, self.n)
+        a = vector.reshape(*vector.shape[:-1], self.n, self.n)
         x, y = self.x, self.y
-        return (x.h @ a @ y.g + self._mixed*a + x.g @ a @ y.h).reshape(vector.shape)
+        xx = matmul(matmul(x.h, a), y.g)
+        yy = matmul(matmul(x.g, a), y.h)
+        return (xx + self._mixed*a + yy).reshape(vector.shape)
 
     def _factor(self, mass: float, viscosity: float) -> _Factors:
         """Factor I + viscosity U.T D^-1 U for all four parity pairs together."""

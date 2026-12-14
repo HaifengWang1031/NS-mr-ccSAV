@@ -166,6 +166,27 @@ def test_scalar_rejection_preserves_input_and_replays_accepted_nodes(cuda):
     _check_stages(cpu, gpu, replay.stages, result.final_stages)
 
 
+def test_replayed_stage_rechecks_the_current_pressure(cuda, monkeypatch):
+    _, gpu, initial = _flow(cuda, with_lid=True)
+    state = gpu.upload_state(initial)
+    scheme = SDIRK3MRSAV(gamma=2.)
+    scheme.step(gpu, state, .001)  # Capture all graphs with valid stage data.
+    stage = type(gpu._sdirk3_mrsav_device(state))
+    check = stage.check
+
+    def corrupt_pressure(self, velocity, pressure, *args, **kwargs):
+        # Perturb only the combined pressure after both linear solves have passed.
+        pressure = pressure.copy()
+        pressure[1] += .1
+        return check(self, velocity, pressure, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stage, 'check', corrupt_pressure)
+        with pytest.raises(RuntimeError, match='SAV stage residuals'):
+            scheme.step(gpu, state, .002)
+    assert scheme.step(gpu, state, .002).state.t == .002
+
+
 def test_odd_batch_exact_shift_reuse_and_state_validation(cuda):
     cp, create = cuda
     space = Space(12, 1.5, .75)

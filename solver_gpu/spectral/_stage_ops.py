@@ -33,6 +33,27 @@ class _PendingStage(NamedTuple):
     metrics: cp.ndarray
 
 
+class StageFields(NamedTuple):
+    """Replay inputs shared by the NS and MHD residual checks."""
+    velocity: cp.ndarray
+    rhs: cp.ndarray
+    convection: cp.ndarray
+    pressure: cp.ndarray
+    shift: float | cp.ndarray
+    dt: float | cp.ndarray
+    response: cp.ndarray
+
+    def pack(self) -> cp.ndarray:
+        # Every trial supplies new time coefficients, including after rejection.
+        return cp.concatenate((self.velocity, self.rhs, self.convection, self.pressure,
+                               cp.full(1, self.shift), cp.full(1, self.dt), self.response.reshape(1)))
+
+    @classmethod
+    def unpack(cls, packed: cp.ndarray, size: int) -> StageFields:
+        velocity, rhs, convection = packed[:3*size].reshape(3, size)
+        return cls(velocity, rhs, convection, packed[3*size:-3], *packed[-3:])
+
+
 class StageOps:
     def __init__(self, model: _LegendreFields, state: _DeviceState) -> None:
         self._model = model
@@ -81,25 +102,44 @@ class StageOps:
         scale = cp.sqrt(dot(adv.weak, adv.coefficients)*dot(weak_response, solved.w))
         return correct(predictor, dt, d, rhs, alpha, beta, scale)
 
-    def check(self, velocity: cp.ndarray, pressure: cp.ndarray, loads: _DeviceLoads,
-              predictor: cp.ndarray, correction: _DeviceCorrection, scalar_residual: cp.ndarray, *,
-              shift: float, dt: float, response: cp.ndarray) -> tuple[cp.ndarray, _PendingStage]:
+    def _check_fields(self, fields: StageFields) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray]:
+        """Re-evaluate both the coefficient equation and every continuity row."""
         model = self._model
         ops = model._stokes
-        linear = ops.inverse_mass(ops.stiffness(velocity))
+        velocity, rhs, adv, pressure, shift, dt, response = fields
+        # The two banded mass sweeps are independent. Launch them as one batch.
+        weak = cp.stack((ops.stiffness(velocity), ops.gradient(pressure)))
+        linear, gradient = ops.inverse_mass(weak)
         continuity = ops.divergence(velocity)
         if model._lifting is not None:
             _, div, strong = model._lifting
             linear += strong
             continuity += div
-        divergence = model._quadrature.divergence_inf(velocity)
         constraints = continuity[model._first_constraint:]
         cont = cp.max(cp.abs(constraints)) if constraints.size else cp.zeros(())
-        gradient = ops.inverse_mass(ops.gradient(pressure))
-        adv = loads.convection.coefficients
-        defect = combine((1., velocity), (shift, linear), (dt, gradient), (-1., loads.rhs), (response, adv))
-        residual = cp.max(cp.abs(defect))/(1+cp.max(cp.abs(loads.rhs))+cp.abs(response)*cp.max(cp.abs(adv)))
-        max_velocity = cp.max(cp.abs(velocity))
+        defect = combine((1., velocity), (shift, linear), (dt, gradient), (-1., rhs), (response, adv))
+        residual = cp.max(cp.abs(defect))/(1+cp.max(cp.abs(rhs))+cp.abs(response)*cp.max(cp.abs(adv)))
+        return linear, residual, cont, cp.max(cp.abs(velocity))
+
+    def _packed_check(self, packed: cp.ndarray) -> cp.ndarray:
+        fields = StageFields.unpack(packed, 2*self._model.modes)
+        linear, *metrics = self._check_fields(fields)
+        return cp.concatenate((linear, cp.stack(metrics)))
+
+    def check(self, velocity: cp.ndarray, pressure: cp.ndarray, loads: _DeviceLoads,
+              predictor: cp.ndarray, correction: _DeviceCorrection, scalar_residual: cp.ndarray, *,
+              shift: float, dt: float, response: cp.ndarray) -> tuple[cp.ndarray, _PendingStage]:
+        fields = StageFields(velocity, loads.rhs, loads.convection.coefficients, pressure, shift, dt, response)
+        execution = self._model._stage_checks
+        if execution is None:
+            linear, residual, cont, max_velocity = self._check_fields(fields)
+        else:
+            with execution:
+                result = execution.replay(self._packed_check, fields.pack())
+            linear = result[:-3]
+            residual, cont, max_velocity = result[-3:]
+        # The quadrature owns its dense and parity-folded physical divergence paths.
+        divergence = self._model._quadrature.divergence_inf(velocity)
         stage_ok = (correction.valid & cp.isfinite(residual) & cp.isfinite(scalar_residual)
                     & cp.isfinite(cont) & cp.isfinite(divergence)
                     & (residual <= _STAGE_TOLERANCE) & (scalar_residual <= _STAGE_TOLERANCE)

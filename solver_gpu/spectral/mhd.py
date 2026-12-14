@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import fields
+from operator import matmul as product
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -62,6 +63,10 @@ class CudaLegendreMHD:
             self._magnetic = MagneticSolver(n, space.lx, space.ly)
             self._stokes = CurlStokes(space, tolerance, linear_solver)
             self._flux = FluxExecution(3*n*n)
+            # Two response rows, each with three Stokes checks and one magnetic residual.
+            self._pair_checks = FluxExecution(2*(3*self.modes+4))
+            # Three packed MHD fields, pressure, shift, dt and response coefficient.
+            self._stage_checks = FluxExecution(9*self.modes+(n+2)**2+3)
 
     def _field(self, z: Array | cp.ndarray) -> cp.ndarray:
         cp = self._cp
@@ -123,15 +128,21 @@ class CudaLegendreMHD:
         from .._stage_arrays import dot
 
         with self._device:
-            return float(dot(self._field(left), self.mass(self._field(right))))
+            return float(dot(self._field(left), self.mass(right)))
 
     def mass(self, z: cp.ndarray) -> cp.ndarray:
+        if isinstance(z, self._cp.ndarray) and not z.flags.c_contiguous:
+            z = self._cp.ascontiguousarray(z)
+        z = self._field(z)
+        # The magnetic mass is the scalar Dirichlet stiffness in this same basis.
         return self._cp.concatenate((self._stokes.mass(z[:self.cut]),
-                                     self._magnetic.apply_mass(z[self.cut:])))
+                                     self._stokes.stiffness(z[self.cut:])))
 
-    def apply_K(self, z: cp.ndarray) -> cp.ndarray:
+    def apply_K(self, z: cp.ndarray, *,
+                matmul: Callable[[cp.ndarray, cp.ndarray], cp.ndarray] = product) -> cp.ndarray:
+        magnetic = self._magnetic.apply_stiffness(z[self.cut:], matmul=matmul)
         return self._cp.concatenate((self._stokes.stiffness(z[:self.cut]),
-                                     (self.eta/self.nu)*self._magnetic.apply_stiffness(z[self.cut:])))
+                                     (self.eta/self.nu)*magnetic))
 
     def sample(self, velocity: cp.ndarray) -> tuple[cp.ndarray, ...]:
         """Total u, v, Bx, By, vorticity and current on the device quadrature grid."""
@@ -172,14 +183,21 @@ class CudaLegendreMHD:
         # A callback may reuse its buffer on the next stage.
         return field.copy() if isinstance(sample, self._cp.ndarray) else field
 
-    def _divergences(self, z: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray]:
+    def _divergences(self, z: cp.ndarray, *,
+                     matmul: Callable[[cp.ndarray, cp.ndarray], cp.ndarray] = product
+                     ) -> tuple[cp.ndarray, cp.ndarray]:
         """Per-column modal and quadrature norms, with separate field axes."""
         cp, n = self._cp, self.space.size
         u = self._stokes.divergence(z[..., :self.cut]).reshape(-1, n+2, n+2)
-        b = magnetic_divergence(z[..., self.cut:].reshape(-1, n, n), self.X, self.Y)
-        div = cp.stack((u, b), axis=1)
-        return (cp.abs(div).max(axis=(2, 3)),
-                cp.abs(self.X.polys @ div @ self.Y.polys.T).max(axis=(2, 3)))
+        potentials = z[..., self.cut:].reshape(-1, n, n)
+        modal, physical = [], []
+        for du, a in zip(u, potentials, strict=True):
+            db = magnetic_divergence(a, self.X, self.Y, matmul=matmul)
+            for coefficients in (du, db):
+                modal.append(cp.abs(coefficients).max())
+                values = matmul(matmul(self.X.polys, coefficients), self.Y.polys.T)
+                physical.append(cp.abs(values).max())
+        return cp.stack(modal).reshape(-1, 2), cp.stack(physical).reshape(-1, 2)
 
     def _responses(self, loads: cp.ndarray, mass: float, viscosity: float
                    ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
@@ -190,13 +208,28 @@ class CudaLegendreMHD:
                                           mass=mass, viscosity=viscosity)
         a, errors = self._magnetic.solve_checked(loads[:, self.cut:], mass, viscosity*self.eta/self.nu)
         z = cp.concatenate((uv, a), axis=1)
-        modal, physical = self._divergences(z)
+        if len(z) == 2:
+            packed = cp.concatenate((z, checks, errors[:, None]), axis=1)
+            metrics = self._pair_checks.run_packed(self._check_pair, packed.ravel()).reshape(2, 4)
+        else:
+            metrics = self._check_responses(z, checks, errors)
+        return z, p, metrics
+
+    def _check_pair(self, packed: cp.ndarray) -> cp.ndarray:
+        rows = packed.reshape(2, -1)
+        return self._check_responses(rows[:, :-4], rows[:, -4:-1], rows[:, -1],
+                                     matmul=self._pair_checks.matmul).ravel()
+
+    def _check_responses(self, z: cp.ndarray, checks: cp.ndarray, errors: cp.ndarray, *,
+                         matmul: Callable[[cp.ndarray, cp.ndarray], cp.ndarray] = product) -> cp.ndarray:
+        cp = self._cp
+        modal, physical = self._divergences(z, matmul=matmul)
         residual = cp.maximum(checks[:, 0], errors)
         divergence = physical.max(axis=1)
         constraint = cp.maximum(modal.max(axis=1), divergence)
         valid = ((checks[:, 2] != 0) & cp.isfinite(z).all(axis=1) & (residual <= self.tolerance)
                  & (constraint <= self.tolerance*(1+cp.abs(z).max(axis=1))))
-        return z, p, cp.stack((residual, constraint, valid, divergence), axis=1)
+        return cp.stack((residual, constraint, valid, divergence), axis=1)
 
     def solve_columns(self, columns: Sequence[cp.ndarray], *, mass: float, viscosity: float) -> list[_Solution]:
         if not columns:
@@ -232,6 +265,8 @@ class CudaLegendreMHD:
     def close(self) -> None:
         with self._device:
             self._flux.close()
+            self._pair_checks.close()
+            self._stage_checks.close()
             self._stokes.reduced.close()
             self._magnetic.clear()
         self._closed = True

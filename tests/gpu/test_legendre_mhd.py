@@ -198,3 +198,31 @@ def test_two_column_graph_reloads_both_shifts_and_preserves_results(cuda):
         np.testing.assert_allclose(a.velocity, b.velocity.get(), atol=2.e-10, rtol=0.)
         assert b.residual < 1.e-10
     assert gpu.performance_metrics()['magnetic_factorizations'] == 4
+
+
+def test_replayed_pair_detects_a_highest_mode_magnetic_divergence_in_one_column(cuda):
+    cp, create = cuda
+    n = 8
+    cpu = LegendreMHD(Space(n, 1.3, .8), .02, .035)
+    gpu = create(cpu)
+    # The last potential mode generates P_(n+1)(x) P_n(y) in Bx.
+    z = np.zeros(3*cpu.modes)
+    z[-1] = 1.
+    rhs = cp.asarray(cpu.mass(z))
+    strided = cp.asarray(z[::-1].copy())[::-1]
+    np.testing.assert_allclose(gpu.mass(strided).get(), cpu.mass(z), atol=2.e-13, rtol=0.)
+    loads = cp.stack((cp.zeros_like(rhs), rhs))
+    _, _, clean = gpu._responses(loads, 1., 0.)
+
+    # Perturb only the independent x derivative after capture. The extra term
+    # in div(B) is delta * 2(2n+1)/Ly * P_0(x) P_n(y), absent in column zero.
+    delta = .125
+    gpu.X.d[0, n+1] += delta
+    _, _, replayed = gpu._responses(loads, 1., 0.)
+    modal = delta*2*(2*n+1)/cpu.space.ly
+    physical = modal*np.max(np.abs(cpu.Y.polys[:, n]))
+    np.testing.assert_array_equal(clean.get()[:, 2], [1., 1.])
+    np.testing.assert_allclose(replayed.get()[:, 1:], [[0., 1., 0.], [modal, 0., physical]],
+                               atol=2.e-10, rtol=0.)
+    with pytest.raises(RuntimeError, match='MHD response failed'):
+        gpu.solve_columns([loads[1], loads[0]], mass=1., viscosity=0.)

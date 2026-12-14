@@ -16,6 +16,13 @@ def _finite(value: float) -> bool:
     return isinstance(value, Real) and not isinstance(value, bool) and bool(np.isfinite(value))
 
 
+def _apply_columns(operator: sp.spmatrix, columns: Array) -> Array:
+    """Keep the small SAV batch contiguous per RHS for solves and norm checks."""
+    if columns.shape[1] == 1:
+        return operator @ columns
+    return np.stack([operator @ column for column in columns.T]).T
+
+
 def _size(space: Space, minimum: int) -> int:
     if type(space.size) is not int or space.size < minimum:
         raise ValueError(f'Expected at least {minimum} Legendre velocity modes per direction')
@@ -144,9 +151,14 @@ class SolenoidalStokes:
 
     def _defect(self, velocity: Array, loads: Array, mass: float, viscosity: float) -> Array:
         """Reapply the original component operators, independent of the reduction."""
-        defect = -loads
-        for u, r in zip(np.vsplit(velocity, 2), np.vsplit(defect, 2), strict=True):
-            r += mass*(self.mass @ u) + viscosity*(self.stiffness @ u)
+        # One contiguous vector per component and RHS. Apply the original
+        # operators even when cached factors are used for the reduced solve.
+        defect = np.empty_like(loads, order='F')
+        modes = self.space.velocity_dofs
+        components = velocity.T.reshape(-1, modes)
+        for u, r in zip(components, defect.T.reshape(-1, modes), strict=True):
+            r[:] = mass*(self.mass @ u) + viscosity*(self.stiffness @ u)
+        defect -= loads
         return defect
 
     def _velocity(self, rhs: Array, loads: Array, mass: float, viscosity: float) -> Array:
@@ -158,9 +170,10 @@ class SolenoidalStokes:
             coefficients = self.woodbury.solve(rhs, mass, viscosity)
             # Refine once using the same boundary factors. Project away the
             # pressure part of the defect before solving for the correction.
-            defect = self._defect(self.Z @ coefficients, loads, mass, viscosity)
-            coefficients -= self.woodbury.solve(self.Z.T @ defect, mass, viscosity)
-        return self.Z @ coefficients
+            defect = self._defect(_apply_columns(self.Z, coefficients), loads, mass, viscosity)
+            correction = _apply_columns(self.Z.T, defect)
+            coefficients -= self.woodbury.solve(correction, mass, viscosity)
+        return _apply_columns(self.Z, coefficients)
 
     def solve_loads(self, loads: Array, *, mass: float, viscosity: float) -> Array:
         """Solve one shift for raw weak loads of shape (2*n*n, nrhs)."""
@@ -182,16 +195,19 @@ class SolenoidalStokes:
         if not loads.shape[1]:
             return np.empty_like(loads), np.empty_like(loads), np.empty(0)
 
-        rhs = self.Z.T @ loads
+        rhs = _apply_columns(self.Z.T, loads)
         velocity = self._velocity(rhs, loads, mass, viscosity)
 
         # Reapply the original component operators to the returned field. Only
         # its projection onto the curl tests must balance the applied force.
         defect = self._defect(velocity, loads, mass, viscosity)
-        momentum = np.max(np.abs(self.Z.T @ defect), axis=0) / (1 + np.max(np.abs(rhs), axis=0))
-        divergence = np.max(np.abs(self.D @ velocity), axis=0)
-        magnitude = np.max(np.abs(velocity), axis=0)
-        for j, (error, div, norm) in enumerate(zip(momentum, divergence, magnitude, strict=True)):
+        momentum = np.empty(loads.shape[1])
+        project = self.Z.T
+        for j, field in enumerate(velocity.T):
+            error = np.max(np.abs(project @ defect[:, j])) / (1 + np.max(np.abs(rhs[:, j])))
+            momentum[j] = error
+            div = np.max(np.abs(self.D @ field))
+            norm = np.max(np.abs(field))
             if (not np.isfinite([error, div, norm]).all() or error > self.tolerance
                     or div > self.tolerance*(1 + norm)):
                 raise RuntimeError(f'Solenoidal Stokes column {j}: momentum={error:.3e}, divergence={div:.3e}')

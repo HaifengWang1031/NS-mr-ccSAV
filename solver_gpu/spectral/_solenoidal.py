@@ -19,8 +19,42 @@ from ._stokes import VelocityForms
 
 if TYPE_CHECKING:
     from nvmath.sparse.advanced import DirectSolver
+    from scipy.sparse import csr_matrix as HostCSR
 
     from ._woodbury import WoodburySolver
+
+
+# Z, D and their transposes have at most four entries per row. Use the
+# original CPU matrices, one thread per row, with no sparse solver workspace
+# or allocations outside the CUDA graph's private pool.
+_APPLY_ROWS = cp.ElementwiseKernel(
+    'raw float64 data, raw int32 indices, raw int32 offsets, raw float64 x, '
+    'int32 rows, int32 cols', 'float64 out', r'''
+    const int row = i % rows;
+    const auto base = (i / rows) * cols;
+    double sum = 0.;
+    for (int j = offsets[row]; j < offsets[row+1]; ++j)
+        sum += data[j] * x[base + indices[j]];
+    out = sum;
+    ''', 'curl_apply_rows', options=('--fmad=false',),
+)
+
+
+class _Rows:
+    """Apply a fixed sparse map to the last axis of a vector or batch."""
+
+    def __init__(self, matrix: HostCSR) -> None:
+        self.rows, self.cols = matrix.shape
+        self.data = cp.asarray(matrix.data)
+        self.indices = cp.asarray(matrix.indices, dtype=cp.int32)
+        self.offsets = cp.asarray(matrix.indptr, dtype=cp.int32)
+
+    def __call__(self, values: cp.ndarray) -> cp.ndarray:
+        if values.shape[-1] != self.cols:
+            raise ValueError('Unexpected Legendre coefficient count')
+        result = _APPLY_ROWS(self.data, self.indices, self.offsets, cp.ascontiguousarray(values),
+                             self.rows, self.cols, size=values.size//self.cols*self.rows)
+        return result.reshape(*values.shape[:-1], self.rows)
 
 
 class _ReducedSystem:
@@ -94,13 +128,12 @@ class CurlStokes(VelocityForms):
         self.tolerance = tolerance
         self._mass_inverse = MassInverse(space)
         self._pressure = PressureRecovery(space, xp=cp)
-        self._z = csr_matrix(host.Z)
-        self._zt = csr_matrix(host.Z.T.tocsr())
-        self._d = csr_matrix(host.D)
-        self._dt = csr_matrix(host.D.T.tocsr())
+        self._z = _Rows(host.Z)
+        self._zt = _Rows(host.Z.T.tocsr())
+        self._d = _Rows(host.D)
+        self._dt = _Rows(host.D.T.tocsr())
         self.reduced: _ReducedSystem | WoodburySolver
-        self._refine = linear_solver == 'woodbury'
-        if self._refine:
+        if linear_solver == 'woodbury':
             from ._woodbury import WoodburySolver
 
             self.reduced = WoodburySolver(space)
@@ -111,29 +144,50 @@ class CurlStokes(VelocityForms):
         return self._mass_inverse.apply(load)
 
     def divergence(self, velocity: cp.ndarray) -> cp.ndarray:
-        return (self._d @ velocity.T).T
+        return self._d(velocity)
 
     def gradient(self, pressure: cp.ndarray) -> cp.ndarray:
-        return -(self._dt @ (pressure*self._pressure.weights).T).T
+        return -self._dt(pressure*self._pressure.weights)
 
     def solve(self, load: cp.ndarray, *, mass: float,
               viscosity: float) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
         if (not isfinite(mass) or not isfinite(viscosity) or mass < 0. or viscosity < 0.
                 or max(mass, viscosity) == 0.):
             raise ValueError('Require finite mass, viscosity >= 0 and at least one nonzero')
-        rhs = self._zt @ load.T
-        coefficients = self.reduced.solve(rhs, mass, viscosity)
-        velocity = cp.ascontiguousarray((self._z @ coefficients).T)
-        defect = self._momentum(velocity, mass, viscosity) - load
-        if self._refine:
-            # One correction with the same factors, using the true projected defect.
-            coefficients -= self.reduced.solve(self._zt @ defect.T, mass, viscosity)
-            velocity = cp.ascontiguousarray((self._z @ coefficients).T)
+        if isinstance(self.reduced, _ReducedSystem):
+            rhs = self._zt(load)
+            velocity = self._z(self.reduced.solve(rhs.T, mass, viscosity).T)
             defect = self._momentum(velocity, mass, viscosity) - load
+            return self._checked(load, rhs, velocity, defect)
+
+        packed = self.reduced.solve_refined(load, mass, viscosity, self._refined)
+        # Independent snapshots of all three results survive subsequent graph replays.
+        count = len(load)
+        velocity = packed[:load.size].reshape(load.shape)
+        pressure = packed[load.size:-3*count].reshape(count, -1)
+        return velocity, pressure, packed[-3*count:].reshape(count, 3)
+
+    def _refined(self, columns: cp.ndarray) -> cp.ndarray:
+        """One correction using the full momentum defect and the same shift factors."""
+        system = self.reduced
+        assert not isinstance(system, _ReducedSystem)
+        load = columns.T
+        rhs = self._zt(load)
+        coefficients = system.apply(rhs.T)
+        velocity = self._z(coefficients.T)
+        defect = self._momentum(velocity, system.mass, system.viscosity) - load
+        coefficients -= system.apply(self._zt(defect).T)
+        velocity = self._z(coefficients.T)
+        defect = self._momentum(velocity, system.mass, system.viscosity) - load
+        results = self._checked(load, rhs, velocity, defect)
+        return cp.concatenate([part.ravel() for part in results])
+
+    def _checked(self, load: cp.ndarray, rhs: cp.ndarray, velocity: cp.ndarray,
+                 defect: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
         pressure = self._pressure.recover(defect)
 
         # Check both the curl tests and every original momentum row after recovery.
-        projected = cp.max(cp.abs(self._zt @ defect.T), axis=0)/(1+cp.max(cp.abs(rhs), axis=0))
+        projected = cp.max(cp.abs(self._zt(defect)), axis=1)/(1+cp.max(cp.abs(rhs), axis=1))
         full = cp.max(cp.abs(defect + self.gradient(pressure)), axis=1)/(1+cp.max(cp.abs(load), axis=1))
         residual = cp.maximum(projected, full)
         divergence = cp.max(cp.abs(self.divergence(velocity)), axis=1)

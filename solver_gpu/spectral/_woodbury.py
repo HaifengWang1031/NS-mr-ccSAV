@@ -6,6 +6,7 @@ boundary modes per axis. See docs/solenoidal.md for the derivation.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import NamedTuple
 
 import cupy as cp
@@ -125,6 +126,10 @@ class WoodburySolver:
 
         self._key: tuple[float, float] | None = None
         self._shift: _ShiftFactors | None = None
+        # The full momentum residual inside the graph must use the current
+        # shift too. Python floats would freeze their first values at capture.
+        self.mass = cp.empty((), dtype=cp.float64)
+        self.viscosity = cp.empty((), dtype=cp.float64)
         self._execution = BatchExecution()
         self.factorizations = 0
         self.solves = 0
@@ -178,26 +183,29 @@ class WoodburySolver:
             return self._shift
         return _ShiftFactors(inverse_diagonal, scale_x, scale_y, BoundaryCholesky(lower))
 
-    def solve(self, rhs: cp.ndarray, mass: float, viscosity: float) -> cp.ndarray:
-        """Solve reduced load columns in the same natural order as the CPU solver."""
+    def solve_refined(self, load: cp.ndarray, mass: float, viscosity: float,
+                      solve_pair: Callable[[cp.ndarray], cp.ndarray]) -> cp.ndarray:
+        """Run one checked Stokes batch, including both applications of the inverse."""
         if self._pair_axes is None:
             raise RuntimeError('CUDA Woodbury solver was closed')
-        if (not isinstance(rhs, cp.ndarray) or rhs.dtype != cp.float64 or rhs.ndim != 2
-                or rhs.shape[0] != self._basis.modes**2 or not rhs.shape[1]
-                or rhs.device != self._basis.matrices.qx.device):
-            raise ValueError('Expected nonempty reduced FP64 columns on the model device')
+        if (not isinstance(load, cp.ndarray) or load.dtype != cp.float64 or load.ndim != 2
+                or load.shape[1] != 2*(self._basis.modes+2)**2 or not len(load)
+                or load.device != self._basis.matrices.qx.device):
+            raise ValueError('Expected nonempty FP64 velocity loads on the model device')
 
         with self._execution:
             if self._key != (mass, viscosity):
                 self._key = None
                 self._shift = self._factor(mass, viscosity)
+                self.mass.fill(mass)
+                self.viscosity.fill(viscosity)
                 self._key = mass, viscosity
                 self.factorizations += 1
-            result = self._execution.run(self._apply, rhs)
-            self.solves += 1
+            result = self._execution.run(solve_pair, load.T)
+            self.solves += 2
             return result
 
-    def _apply(self, rhs: cp.ndarray) -> cp.ndarray:
+    def apply(self, rhs: cp.ndarray) -> cp.ndarray:
         """Change basis, apply the boundary correction, and return to curl coordinates."""
         shift = self._shift
         assert shift is not None

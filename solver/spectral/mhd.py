@@ -181,13 +181,10 @@ class LegendreMHD:
     def solve_columns(self, columns: Sequence[Array], *, mass: float, viscosity: float) -> list[SolveResult]:
         if not columns:
             return []
-        rhs = np.column_stack([self._packed(column) for column in columns])
+        rhs = np.stack([self._packed(column) for column in columns]).T
         cut = 2*self.modes
         uv, defect, projected = self.stokes.solve_checked(rhs[:cut], mass=mass, viscosity=viscosity)
-        p = self.pressure.recover(defect.T)
-        # Check every momentum row after pressure recovery, not just the projected ones.
-        remainder = defect - self.stokes.D.T @ (p*self.pressure.weights).T
-        full = np.max(np.abs(remainder), axis=0)/(1+np.max(np.abs(rhs[:cut]), axis=0))
+        p, full = self.pressure.recover_checked(defect.T, rhs[:cut].T, self.stokes.D)
         a, magnetic = self.magnetic.solve_checked(rhs[cut:], mass, viscosity*self.eta/self.nu)
         errors = np.maximum(np.maximum(projected, full), magnetic)
         if not np.isfinite(errors).all() or np.any(errors > self.tolerance):

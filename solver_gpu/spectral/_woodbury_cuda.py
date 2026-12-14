@@ -161,7 +161,7 @@ class BatchExecution:
 
 
 class FluxExecution:
-    """One fixed quadrature and one packed input per model, independent of step size."""
+    """One fixed-shape field operation with a private cuBLAS workspace."""
 
     def __init__(self, size: int) -> None:
         self._size = size
@@ -185,23 +185,30 @@ class FluxExecution:
         """Include fixed boundary uploads in the first cross-stream wait."""
         self._execution.record_ready()
 
-    def run(self, assemble: Callable[[cp.ndarray], tuple[cp.ndarray, cp.ndarray | float]],
-            velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
+    def run_packed(self, apply: Callable[[cp.ndarray], cp.ndarray], value: cp.ndarray) -> cp.ndarray:
+        """Capture one operation per instance. Its input and result have fixed layouts."""
         if self._closed:
             raise RuntimeError('The flux workspace was closed')
-        if (velocity.shape != (self._size,) or velocity.dtype != cp.float64
-                or velocity.device.id != self._device or cp.cuda.Device().id != self._device):
+        if (value.shape != (self._size,) or value.dtype != cp.float64
+                or value.device.id != self._device or cp.cuda.Device().id != self._device):
             raise ValueError('Expected a packed FP64 field on the active model device')
 
-        def packed(value: cp.ndarray) -> cp.ndarray:
+        def compute(fields: cp.ndarray) -> cp.ndarray:
             self._blas.bind()
+            return apply(fields)
+
+        with self._execution:
+            return self._execution.replay(compute, value)
+
+    def run(self, assemble: Callable[[cp.ndarray], tuple[cp.ndarray, cp.ndarray | float]],
+            velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
+        def packed(value: cp.ndarray) -> cp.ndarray:
             load, work = assemble(value)
             # A fixed wall contributes a device scalar. Copy it out with its
             # load so the next stage cannot overwrite either result.
             return cp.concatenate((load, work.reshape(1))) if isinstance(work, cp.ndarray) else load
 
-        with self._execution:
-            result = self._execution.replay(packed, velocity)
+        result = self.run_packed(packed, velocity)
         if result.size == self._size:
             return result, 0.
         return result[:-1], result[-1:].reshape(())

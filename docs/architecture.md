@@ -408,18 +408,25 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   一维奇偶特征基和 CPU 边界小系统。`SolenoidalStokes.close()` 统一释放移位分解，
   保留累计计数。空批和分解失败不增加已求解批数。两端的 `woodbury` 只保存最近一次精确移位，
   使用原速度算子复核并做一次线性残差校正。详见 [ADR 0004](adr/0004-curl-woodbury.md)。
-  `solenoidal_pressure.py` 在 NumPy 和 CuPy 上用同一套矩差分恢复阶段乘子。
+  CPU 按列连续存储短批量，用原速度质量和刚度矩阵复算缺陷。
+  `solenoidal_pressure.py` 在 CPU 和 CUDA 上按同一套矩差分恢复阶段乘子。
+  CPU 的 NS 和 MHD 共用 `recover_checked`，逐列用完整散度矩阵的转置复核动量。
+  FP64 的 Numba 扫描先求两列锚点，禁用 JIT 时使用数组实现。
   `solenoidal_lifting.py` 提供静态无散顶盖。两种 CPU 谱模型共用速度表示、求积和诊断。
   `solenoidal_model.py` 用无散速度组装通量，缓存顶盖自对流与提升功的投影因子。
   混合空间保留 `model.py` 的一般反对称形式。默认完整动量检查，显式关闭压力恢复时仅检查投影方程。
   矩形 MHD 的 `_mhd_fields.py` 共享无迹应力和感应载荷的投影，`mhd_lid.py` 负责竖直磁场的顶盖牵引功。
 - `solver_gpu/spectral/` 初始化从 `solver/spectral/` 复用基、Gauss 点和一维因子。
-  原混合模型不装配二维稀疏系统。逐点无散模型上传旋度矩阵和散度矩阵，
+  原混合模型不装配二维稀疏系统。逐点无散模型上传旋度矩阵和散度矩阵及各自的转置，
+  沿原 CSR 行逐项计算。Woodbury 双右端图覆盖投影、精化、压力恢复与逐列复核。
+  变步长时同步更新因子和用于原方程检查的两个设备移位系数。
   `_solenoidal.py` 的默认分支另上传约化算子并管理固定图 cuDSS 分解。
   [低秩算法](../solver_gpu/spectral/_woodbury.py) 复用 CPU 一维基，负责奇偶布局、
   移位权重、边界系统与变换回代。[CUDA 执行层](../solver_gpu/spectral/_woodbury_cuda.py)
   负责 cuBLAS 句柄、批量乘法与三角求解、跨流事件和双右端图捕获。
   同一执行层的 `FluxExecution` 为稠密无散 NS 和矩形 MHD 的非线性各自持有固定形状的图。
+  矩形 MHD 另用两个实例分别复核双列响应和组合阶段。图内独立展开磁场两分量并求导，
+  对速度和磁场都检查全部模态和求积点。材料参数、固定边界或容差改变时重新构造模型。
   每次只更新输入，载荷和提升功从私有区域一起复制出来。模型切换流时由事件排序，
   不支持同一实例并发执行。关闭模型时释放图和私有 cuBLAS 资源。
   CUDA Graph 保留私有工作区，图外原址更新移位因子，图输出按次独立保存。
@@ -428,7 +435,9 @@ max_wall_seconds 仅在段边界检查。旧 schema 1 可只读，但不能用�
   外力、固定顶盖和显式传输；`_quadrature.py` 拥有对流、去混叠、lifting 功和诊断；
   `_stokes.py` 拥有移位因子、压力求解和原弱方程检查。GPU 共用 `_stage_arrays.py`
   的 FP64 数组、点积和 SAV 校正原语；时间系数及阶段循环仍只在 `SDIRK3MRSAV`。
-  Legendre 的 `_stage_ops.py` 执行质量配对及 lifting 功，不把弱连续性残差与物理散度混用。
+  Legendre 的 `_stage_ops.py` 执行质量配对及 lifting 功，分开记录连续性残差与物理散度。
+  NS 的系数检查把刚度与压力梯度的质量逆放入同一批，物理散度仍由求积模块独立计算。
+  `StageFields` 统一 NS 与 MHD 阶段图的输入布局，每次重传本阶段的场、载荷、压力及时间系数。
   大模态 Helmholtz 的奇偶块、带状扫掠和打包工作区归 `_helmholtz.py`；`_folded.py`
   复用 Gauss 反射给对流和物理散度，不减少原始采样点。两条路径都保留原空间方程检查。
   CPU 控制器读取标量；非恒定外力由调用者提供，返回 NumPy 时才将该外力向量上传。

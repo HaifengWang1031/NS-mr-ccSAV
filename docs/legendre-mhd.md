@@ -104,6 +104,12 @@ with TemporaryDirectory() as directory:
 
 [设备模型](../solver_gpu/spectral/mhd.py)需要 Linux 上的 `gpu-fem` 环境，静壁和光滑顶盖都采用三阶 SDIRK3-mr-ccSAV。初始投影由 CPU 完成。下例沿用上面的 `m` 和 `initial`。时变体力回调须返回打包的 FP64 弱载荷。磁场双右端的变换、精化和原方程残差使用 CUDA Graph，换步长时原位更新对角逆、边界 Cholesky 因子与移位系数。两场系数和压力留在设备上。
 
+磁势的质量作用等于同一基下的标量 Dirichlet 刚度作用，设备端复用带状核。
+双列响应和组合阶段各用一张独立的检查图，分别核对两场的全部散度系数和求积点值。
+每张检查图有 32 MiB 的 cuBLAS 工作区，另需临时数组。步长和载荷可变。
+若改变扩散系数、固定边界或容差，须重新构造模型。用完调用 `close()`。
+计时与误差见[阶段优化验证](validation.md#legendre-stage)。
+
 ```python
 from solver_gpu.spectral import CudaLegendreMHD
 

@@ -14,6 +14,7 @@ from solver.schemes.sdirk3_mrsav import (
 
 from .._stage_arrays import combine, correct, dot
 from .._stage_summary import StageSummary, checked_stage_records
+from ._stage_ops import StageFields
 from .model import _DeviceState
 
 if TYPE_CHECKING:
@@ -90,25 +91,34 @@ class StageOps:
     def check(self, velocity: cp.ndarray, pressure: cp.ndarray, loads: _DeviceLoads,
               predictor: cp.ndarray, correction: _DeviceCorrection, scalar_residual: cp.ndarray, *,
               shift: float, dt: float, response: cp.ndarray) -> tuple[cp.ndarray, _PendingStage]:
-        model = self.model
-        linear = model.apply_K(velocity)
-        defect = combine((1., model.mass(velocity)), (shift, linear),
-                         (-1., loads.rhs), (response, loads.convection))
-        defect[:model.cut] += dt*model._stokes.gradient(pressure)
-        scale = 1+cp.abs(loads.rhs).max()+cp.abs(response)*cp.abs(loads.convection).max()
-        residual = cp.abs(defect).max()/scale
-        modal, physical = model._divergences(velocity)
-        cont, div = modal.max(), physical.max()
-        valid = (correction.valid & cp.isfinite(velocity).all() & cp.isfinite(pressure).all()
-                 & (residual <= _STAGE_TOLERANCE) & (scalar_residual <= _STAGE_TOLERANCE)
-                 & (cp.maximum(cont, div) <= model.tolerance*(1+cp.abs(velocity).max())))
+        fields = StageFields(velocity, loads.rhs, loads.convection, pressure, shift, dt, response)
+        result = self.model._stage_checks.run_packed(self._check_fields, fields.pack())
+        residual, cont, div, fields_ok = result[-4:]
+        valid = correction.valid & (fields_ok != 0) & (scalar_residual <= _STAGE_TOLERANCE)
         summary = StageSummary(
             predictor=predictor, first=correction.first, r=correction.r, factor=correction.factor,
             residual=residual, divergence=div, continuity=cont, scalar_residual=scalar_residual,
             stage_ok=valid, solve_ok=cp.all(loads.checks[:, 2]),
             solve_residual=loads.checks[:, 0].max(), solve_constraint=loads.checks[:, 1].max(),
         )
-        return linear, _PendingStage(pressure, summary.pack())
+        return result[:-4], _PendingStage(pressure, summary.pack())
+
+    def _check_fields(self, packed: cp.ndarray) -> cp.ndarray:
+        """Return the stiffness action and diagnostics of the full coupled stage."""
+        model = self.model
+        matmul = model._stage_checks.matmul
+        velocity, rhs, convection, pressure, shift, dt, response = StageFields.unpack(packed, 3*model.modes)
+        linear = model.apply_K(velocity, matmul=matmul)
+        defect = combine((1., model.mass(velocity)), (shift, linear), (-1., rhs), (response, convection))
+        defect[:model.cut] += dt*model._stokes.gradient(pressure)
+        scale = 1+cp.abs(rhs).max()+cp.abs(response)*cp.abs(convection).max()
+        residual = cp.abs(defect).max()/scale
+        modal, physical = model._divergences(velocity, matmul=matmul)
+        cont, div = modal.max(), physical.max()
+        valid = (cp.isfinite(velocity).all() & cp.isfinite(pressure).all()
+                 & (residual <= _STAGE_TOLERANCE)
+                 & (cp.maximum(cont, div) <= model.tolerance*(1+cp.abs(velocity).max())))
+        return cp.concatenate((linear, cp.stack((residual, cont, div, valid))))
 
     def finish(self, t: float, velocity: cp.ndarray, r: cp.ndarray, embedded: cp.ndarray,
                linear: cp.ndarray, stages: list[_PendingStage]) -> Trial:

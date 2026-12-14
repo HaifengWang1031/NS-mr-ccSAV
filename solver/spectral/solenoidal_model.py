@@ -146,8 +146,10 @@ class SolenoidalModel(_LegendreFields):
     def state(self, t: float, velocity: Array, r: float = 0.) -> State:
         return super().state(t, self._checked_velocity(velocity), r)
 
-    def _load(self, vector: Array) -> Array:
-        return (self.mass @ vector.reshape(2, -1).T).T.ravel()
+    def _load(self, fields: Array) -> Array:
+        """Apply mass to a packed velocity or a batch of packed velocity rows."""
+        components = fields.reshape(-1, self.modes)
+        return np.stack([self.mass @ component for component in components]).reshape(fields.shape)
 
     def stage_momentum(self) -> Momentum:
         return _ProjectedMomentum(self) if self._pressure is None else Momentum(self)
@@ -187,15 +189,12 @@ class SolenoidalModel(_LegendreFields):
         fields = np.stack(columns)
         if fields.shape != (len(columns), 2*self.modes) or fields.dtype.kind not in 'iuf':
             raise ValueError('Expected real packed Legendre columns')
-        loads = (self.mass @ fields.reshape(-1, self.modes).T).T.reshape(fields.shape).T
+        loads = self._load(fields).T
         if with_boundary_data and self._lifting is not None:
             loads[:, 0] -= viscosity*np.stack(self._lifting[:2]).ravel()
         velocity, defect, residual = self.stokes.solve_checked(loads, mass=mass, viscosity=viscosity)
         if self._pressure is not None:
-            pressure = self._pressure.recover(defect.T)
-            # Check all momentum rows, including those not used for reconstruction.
-            remainder = defect - self.stokes.D.T @ (pressure*self._pressure.weights).T
-            full = np.max(np.abs(remainder), axis=0)/(1 + np.max(np.abs(loads), axis=0))
+            pressure, full = self._pressure.recover_checked(defect.T, loads.T, self.stokes.D)
             if not np.isfinite(pressure).all() or not np.isfinite(full).all() or np.any(full > self.stokes.tolerance):
                 raise RuntimeError(f'Pressure recovery failed full momentum check: {full}')
             residual = np.maximum(residual, full)

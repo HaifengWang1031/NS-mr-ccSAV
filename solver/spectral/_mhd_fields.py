@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from operator import matmul as product
 
 import numpy as np
 from numpy.polynomial.legendre import legder, legvander
@@ -46,11 +47,12 @@ def reconstruct(z: Array, X: Axis, Y: Axis, *, curls: bool = True) -> tuple[Arra
     return (*fields, omega, current)
 
 
-def magnetic_divergence(a: Array, X: Axis, Y: Axis) -> Array:
+def magnetic_divergence(a: Array, X: Axis, Y: Axis, *,
+                        matmul: Callable[[Array, Array], Array] = product) -> Array:
     """Differentiate both component expansions independently, including the highest modes."""
-    bx = X.phi @ a @ Y.derivative.T
-    by = -X.derivative @ a @ Y.phi.T
-    return X.d @ bx + by @ Y.d.T
+    bx = matmul(matmul(X.phi, a), Y.derivative.T)
+    by = matmul(matmul(-X.derivative, a), Y.phi.T)
+    return matmul(X.d, bx) + matmul(by, Y.d.T)
 
 
 def weak_load(X: Axis, Y: Axis, w: Array, fx: Array, fy: Array, gx: Array, gy: Array) -> Array:

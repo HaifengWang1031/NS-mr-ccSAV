@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from ._solenoidal import CurlStokes
     from ._stage_ops import StageOps
     from ._stokes import Stokes
+    from ._woodbury_cuda import BatchExecution
 
 Array = NDArray[np.float64]
 _DIAGNOSTICS = ('kinetic', 'modified_energy', 'divergence_inf', 'h1_seminorm_squared')
@@ -47,6 +48,7 @@ class _LegendreFields:
     """Full velocity fields and transport shared by the two Legendre pressure spaces."""
 
     _stokes: Stokes | CurlStokes
+    _stage_checks: BatchExecution | None = None
     _first_constraint: int
     _extra: str
 
@@ -306,10 +308,12 @@ class CudaSolenoidalSpectral(_LegendreFields):
         self._closed = False
         try:
             from ._solenoidal import CurlStokes
+            from ._woodbury_cuda import BatchExecution
 
             with self._device:
                 self._stokes = CurlStokes(space, tolerance, linear_solver)
                 self._set_lifting(lifting)
+                self._stage_checks = BatchExecution()
         except (ImportError, OSError) as exc:
             raise RuntimeError('CudaSolenoidalSpectral requires the gpu-fem extra') from exc
 
@@ -341,5 +345,7 @@ class CudaSolenoidalSpectral(_LegendreFields):
         """Release the captured flux workspace and the linear solver."""
         with self._device:
             self._quadrature.close()
+            if self._stage_checks is not None:
+                self._stage_checks.close()
             self._stokes.reduced.close()
         self._closed = True

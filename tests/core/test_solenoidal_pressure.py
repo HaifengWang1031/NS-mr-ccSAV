@@ -5,9 +5,36 @@ from numpy.polynomial import Legendre
 
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 from solver.spectral.assembly import Space
+from solver.spectral.lifting import LidLifting
+from solver.spectral.solenoidal import full_divergence
 from solver.spectral.solenoidal_lifting import SolenoidalLid
 from solver.spectral.solenoidal_model import SolenoidalModel
-from solver.spectral.lifting import LidLifting
+from solver.spectral.solenoidal_pressure import PressureRecovery
+
+
+@pytest.mark.parametrize('n,count', [(3, 1), (8, 2), (11, 3)])
+def test_pressure_scans_match_full_gradient_and_array_recovery(n, count):
+    space = Space(n, 1.3, .8)
+    recovery = PressureRecovery(space)
+    divergence = full_divergence(space)
+    rng = np.random.default_rng(39)
+    expected = rng.normal(size=(count, n+2, n+2))
+    expected[:, ::(n+1), ::(n+1)] = 0.
+    expected[:, n-1:n+1, n-1:n+1] = 0.
+    expected = expected.reshape(count, -1)
+    defect = (divergence.T @ (expected*recovery.weights).T).T
+    pressure, full = recovery.recover_checked(defect, -defect, divergence)
+    np.testing.assert_allclose(pressure, expected, atol=2e-13, rtol=0.)
+    np.testing.assert_array_equal(pressure, recovery._recover_array(defect))
+    assert full.shape == (count,) and np.max(full) < 1.e-14
+
+    # One y equation omitted from the scan must still enter the last RHS check.
+    defect[-1, n*n+n] += .5
+    loads = np.full((count, 3*n*n), 1.e8)
+    loads[-1] = 1.
+    checked, errors = recovery.recover_checked(defect, loads[:, :2*n*n], divergence)
+    np.testing.assert_array_equal(checked, pressure)
+    np.testing.assert_allclose(errors, [0.]*(count-1) + [.25], atol=2e-15, rtol=0.)
 
 
 @pytest.mark.parametrize('linear_solver', ['direct', 'woodbury'])

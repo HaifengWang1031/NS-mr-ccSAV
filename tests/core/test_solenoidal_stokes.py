@@ -84,6 +84,22 @@ def test_large_first_column_cannot_hide_a_defect_in_the_second(corrupt):
         solver.solve_loads(loads, mass=1., viscosity=0.)
 
 
+def test_strided_loads_preserve_independent_full_and_projected_defects():
+    n = 11
+    solver = SolenoidalStokes(Space(n, 1.3, .9), linear_solver='woodbury')
+    loads = np.random.default_rng(42).normal(size=(2*n*n, 6))[:, ::-2]
+    loads.setflags(write=False)
+    velocity, defect, residual = solver.solve_checked(loads, mass=.8, viscosity=.04)
+
+    # Assemble both velocity components independently of the packed batch layout.
+    block = .8*solver.mass + .04*solver.stiffness
+    expected = sp.block_diag([block, block]) @ velocity - loads
+    np.testing.assert_allclose(defect, expected, atol=1e-14, rtol=0.)
+    projected = np.max(np.abs(solver.Z.T @ defect), axis=0)
+    scale = 1 + np.max(np.abs(solver.Z.T @ loads), axis=0)
+    np.testing.assert_allclose(residual, projected/scale, atol=1e-15, rtol=0.)
+
+
 def test_bounded_exact_shift_cache_and_empty_batch():
     solver = SolenoidalStokes(Space(3), cache_size=2)
     empty = solver.solve_checked(np.empty((18, 0)), mass=1., viscosity=0.)

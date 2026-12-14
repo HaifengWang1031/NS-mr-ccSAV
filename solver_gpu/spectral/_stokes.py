@@ -163,9 +163,13 @@ class VelocityForms:
         self._mx, self._px = _axis(self.n, space.lx)
         self._my, self._py = _axis(self.n, space.ly)
 
-    def _momentum(self, velocity: cp.ndarray, mass: float, viscosity: float) -> cp.ndarray:
-        return _MOMENTUM(velocity.ravel(), self._mx, self._my, self.n, self.width,
-                         mass, viscosity, size=velocity.size).reshape(velocity.shape)
+    def _momentum(self, velocity: cp.ndarray, mass: float | cp.ndarray,
+                  viscosity: float | cp.ndarray) -> cp.ndarray:
+        # An explicit output fixes the iteration domain for both host scalars
+        # and the 0-D device shifts supplied by a captured Woodbury solve.
+        out = cp.empty(velocity.size, dtype=cp.float64)
+        _MOMENTUM(velocity.ravel(), self._mx, self._my, self.n, self.width, mass, viscosity, out)
+        return out.reshape(velocity.shape)
 
     def mass(self, velocity: cp.ndarray) -> cp.ndarray:
         return self._momentum(velocity, 1., 0.)
