@@ -1,6 +1,8 @@
 """Four-stage, third-order incremental IMEX-SDIRK scheme from Obsidian note 02."""
 from typing import Any
+
 import numpy as np
+
 from ..core import Trial
 from ..model import EvolutionModel, Model, stage_divergences
 from ..momentum import Momentum, stage_momentum
@@ -40,7 +42,8 @@ class SDIRK3:
     name = 'sdirk3'
 
     def step(self, model: Model, state: Any, dt: float) -> Trial:
-        if not np.isfinite(dt) or dt <= 0: raise ValueError('Invalid step size')
+        if not np.isfinite(dt) or dt <= 0:
+            raise ValueError('Invalid step size')
         momentum = stage_momentum(model)
         velocities = [model.vector(state)]
         linear: list[Any] = []

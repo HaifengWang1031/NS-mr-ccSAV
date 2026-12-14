@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -11,21 +10,13 @@ from solver.core import Stage, State
 from solver.fem import FEMModel, MeshSpace, Space
 from solver.fem.space import Array
 
+from .._state import DeviceState
 from ._assembly import VelocityLayout
 
 if TYPE_CHECKING:
     import cupy as cp
 
-    from ._stage_ops import StageOps
-
-
-@dataclass(frozen=True, slots=True)
-class _DeviceState:
-    t: float
-    r: float
-    velocity: cp.ndarray
-    scalar: cp.ndarray
-    owner: object
+    from solver.schemes.device_stage import DeviceStage
 
 
 class CudaFEM:
@@ -96,25 +87,25 @@ class CudaFEM:
                 or value.dtype != cp.float64 or not value.flags.c_contiguous):
             raise ValueError('Expected a contiguous FP64 coefficient vector on this device')
 
-    def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> _DeviceState:
+    def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> DeviceState:
         self._check_vector(velocity, self._n)
         if not np.isfinite([t, r]).all():
             raise ValueError('State time and scalar must be finite')
         with self._device:
-            return _DeviceState(float(t), float(r), velocity, self._cp.asarray(float(r)), self._owner)
+            return DeviceState(float(t), float(r), velocity, self._cp.asarray(float(r)), self._owner)
 
-    def vector(self, state: _DeviceState) -> cp.ndarray:
-        if not isinstance(state, _DeviceState) or state.owner is not self._owner:
+    def vector(self, state: DeviceState) -> cp.ndarray:
+        if not isinstance(state, DeviceState) or state.owner is not self._owner:
             raise ValueError('Expected a state belonging to this CudaFEM model')
         return state.velocity
 
-    def upload_state(self, state: State) -> _DeviceState:
+    def upload_state(self, state: State) -> DeviceState:
         if not isinstance(state, State):
             raise ValueError('Expected a real CPU P2 state')
         with self._device:
             return self.state(state.t, self._cp.asarray(self._layout.pack(state)), state.r)
 
-    def download_state(self, state: _DeviceState) -> State:
+    def download_state(self, state: DeviceState) -> State:
         with self._device:
             velocity = self.vector(state).get()
         return self._layout.unpack(state.t, velocity, state.r)
@@ -124,7 +115,7 @@ class CudaFEM:
         with self._device:
             return stage.pressure.get()
 
-    def _sdirk3_mrsav_device(self, state: _DeviceState) -> StageOps:
+    def _sdirk3_mrsav_device(self, state: DeviceState) -> DeviceStage:
         from ._stage_ops import StageOps
 
         if self._closed:
@@ -148,7 +139,7 @@ class CudaFEM:
         with self._device:
             return bool(self._cp.isfinite(velocity).all())
 
-    def diagnostics(self, state: _DeviceState) -> dict[str, float]:
+    def diagnostics(self, state: DeviceState) -> dict[str, float]:
         from .._stage_arrays import dot
 
         cp = self._cp

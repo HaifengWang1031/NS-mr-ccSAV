@@ -2,7 +2,9 @@
 import numpy as np
 import pytest
 
+from solver.column_checks import ColumnChecks
 from solver_gpu._stage_summary import StageSummary, checked_stage_records
+from solver_gpu.spectral._layout import MHDPair, StageFields, StokesBatch
 
 
 def test_stage_records_keep_pressure_on_device_and_separate_the_two_constraints():
@@ -27,3 +29,36 @@ def test_first_failed_stage_names_the_equation_and_stage(solve_ok, message):
     with pytest.raises(RuntimeError, match=f'Fourier {message}.*stage 2'):
         checked_stage_records(np.array([good, bad, bad]), [object()]*3,
                               backend='Fourier', equation='momentum')
+
+
+def test_flat_responses_keep_the_two_verdicts_and_their_distinct_pressure_fields():
+    velocity = np.arange(36.).reshape(2, 18)
+    pressure = np.arange(50.).reshape(2, 25) + 100
+    checks = ColumnChecks(np.array([.2, .1]), np.array([.01, .03]), np.array([True, False]))
+    rows = checks.rows(np)
+    batch = StokesBatch(velocity, pressure, rows)
+    restored = StokesBatch.unpack(batch.pack(np), velocity, 25)
+    for old, new in zip(batch, restored, strict=True):
+        np.testing.assert_array_equal(old, new)
+
+    fields = np.arange(54.).reshape(2, 27)
+    pair = MHDPair(fields, rows, np.array([.05, .07]))
+    packed = pair.pack(np)
+    assert packed.size == MHDPair.size(27)
+    recovered = MHDPair.unpack(packed, 27)
+    np.testing.assert_array_equal(recovered.fields, fields)
+    np.testing.assert_array_equal(recovered.magnetic, [.05, .07])
+    per_rhs = ColumnChecks.from_rows(recovered.stokes)
+    np.testing.assert_array_equal(per_rhs.valid, [True, False])
+    assert per_rhs.worst() == ColumnChecks(.2, .03, False)
+
+
+@pytest.mark.parametrize('size', [18, 27])
+def test_stage_buffer_separates_fields_from_pressure_and_current_time_coefficients(size):
+    fields = np.arange(3*size, dtype=float).reshape(3, size)
+    pressure = np.arange(25.) + 100
+    stage = StageFields(*fields, pressure, .004, .02, np.array(-.003))
+    packed = stage.pack(np)
+    assert packed.size == StageFields.size(size, pressure.size)
+    for original, restored in zip(stage, StageFields.unpack(packed, size), strict=True):
+        np.testing.assert_array_equal(original, restored)

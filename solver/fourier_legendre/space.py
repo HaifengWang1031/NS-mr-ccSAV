@@ -11,7 +11,7 @@ from functools import cached_property
 from typing import NamedTuple
 
 import numpy as np
-from numpy.polynomial.legendre import legder, legvander
+from numpy.polynomial.legendre import legder
 from numpy.typing import NDArray
 from scipy.special import roots_legendre
 

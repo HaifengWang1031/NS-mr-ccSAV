@@ -9,19 +9,16 @@ import numpy as np
 from solver.core import Stage, State
 from solver.mac.grid import Array, MACGrid
 
+from .._state import DeviceState
+
 if TYPE_CHECKING:
     import cupy as cp
 
-    from ._stage_ops import StageOps
+    from solver.schemes.device_stage import DeviceStage
 
 
 @dataclass(frozen=True, slots=True)
-class _DeviceState:
-    t: float
-    r: float  # Host mirror for the shared adaptive controller.
-    velocity: cp.ndarray
-    scalar: cp.ndarray
-    owner: object
+class _DeviceState(DeviceState):
     diagnostic_values: cp.ndarray | None = None
 
 
@@ -104,7 +101,7 @@ class CudaMAC:
                         diagnostic_values: cp.ndarray | None) -> _DeviceState:
         return _DeviceState(t, r, velocity, scalar, self._owner, diagnostic_values)
 
-    def _sdirk3_mrsav_device(self, state: _DeviceState) -> StageOps:
+    def _sdirk3_mrsav_device(self, state: _DeviceState) -> DeviceStage:
         from ._stage_ops import StageOps
 
         self.vector(state)  # Reject a foreign state before dispatching a kernel.

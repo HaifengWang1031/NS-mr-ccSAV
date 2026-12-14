@@ -121,8 +121,7 @@ class SpectralStokes:
             raise ValueError('Stokes columns have different counts')
         if not count:
             return []
-        space = self.space
-        size = space.velocity_dofs
+        size = self.space.velocity_dofs
         constraints = []
         for continuity in ([None]*count if continuities is None else continuities):
             constraint = (np.zeros(self.pressure_dofs) if continuity is None
@@ -143,6 +142,15 @@ class SpectralStokes:
         self.solve_calls += 1
         self.right_hand_sides += count
         start = perf_counter()
+        results = self._check_columns(solution, load_x, load_y, constraint, mass=mass, viscosity=viscosity)
+        self.check_seconds += perf_counter()-start
+        return results
+
+    def _check_columns(self, solution: Array, load_x: Array, load_y: Array, constraint: Array,
+                       *, mass: float, viscosity: float) -> list[StokesSolution]:
+        """Check the original weak equations and sample physical divergence for each RHS."""
+        space = self.space
+        size, count = load_x.shape
         velocity_x = solution[:size]
         velocity_y = solution[size:2*size]
         pressure = np.zeros((size, count))
@@ -185,7 +193,6 @@ class SpectralStokes:
                 raise RuntimeError(f'Spectral Stokes residual={residual:.3e}, continuity={continuity_residual:.3e}')
             results.append(StokesSolution(ux, uy, pressure[:, index].reshape(space.size, space.size),
                                           residual, divergence))
-        self.check_seconds += perf_counter()-start
         return results
 
     def divergence_inf(self, velocity_x: Array, velocity_y: Array) -> float:

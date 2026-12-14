@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import cupy as cp
 
 if TYPE_CHECKING:
-    from solver.schemes.sdirk3_mrsav import _Term
+    from solver.schemes.device_stage import WeightedTerm
 
 
 @lru_cache(maxsize=32)
@@ -30,7 +30,7 @@ def _merge_kernel(ny: int, width: int, by: int, bx: int, n_full: int, n_band: in
     )
 
 
-def merge(out: cp.ndarray, full: tuple[_Term, ...], band: tuple[_Term, ...] | list[_Term]) -> None:
+def merge(out: cp.ndarray, full: tuple[WeightedTerm, ...], band: tuple[WeightedTerm, ...] | list[WeightedTerm]) -> None:
     """Accumulate in stage order, extending each packed operand with spectral zeros.
 
     Compact y rows are ordered as in a Fourier transform: 0..k, -k..-1.

@@ -14,9 +14,10 @@ from solver.spectral.solenoidal_lifting import SolenoidalLid
 from ._folded import Axis, Values
 
 if TYPE_CHECKING:
-    from solver.spectral.assembly import Space
+    from solver.spectral.assembly import Array, Space
     from solver.spectral.lifting import LidLifting
-    from ._woodbury_cuda import FluxExecution
+
+    from ._field_graphs import FieldGraphs
 
 _FOLD_MIN_SIZE = 384
 # The two-field flux graph stays faster than folded derivative sampling
@@ -113,32 +114,8 @@ class Quadrature:
         x, wx, y, wy = space.nodes(extra=extra)
         vx, vy = space.velocity_values(x, y)
         dx, dy = space.velocity_derivatives(x, y)
-        self._modal: tuple[cp.ndarray, cp.ndarray] | None = None
-        self._modal_fold: tuple[Values, Values] | None = None
-        self._modal_scale = -2/space.lx, -2/space.ly
-        if space.size >= 64:
-            lx = legendre_values(space.size+1, 2*x/space.lx-1)
-            ly = legendre_values(space.size+1, 2*y/space.ly-1)
-            if space.size >= _FOLD_MIN_SIZE:
-                self._modal_fold = Values(lx), Values(ly)
-            else:
-                self._modal = cp.asarray(lx), cp.asarray(ly)
-        self._lid: tuple[cp.ndarray | float, ...] | None = None
-        self._lid_divergence: cp.ndarray | float = 0.
-        self._weight: cp.ndarray | None = None
-        if lifting is not None:
-            self._weight = cp.asarray(np.outer(wx, wy))
-            gu, gx, gy, _ = lifting.samples(x, y)
-            horizontal = tuple(cp.asarray(a.T, order='C') for a in (gu, gx, gy))
-            if isinstance(lifting, SolenoidalLid):
-                _, gv = lifting.velocity(x, y)
-                _, _, hx, _ = lifting.derivatives(x, y)
-                # The curl lift has hy = -gx, hence no divergence contribution.
-                self._lid = (*horizontal, cp.asarray(gv.T, order='C'),
-                             cp.asarray(hx.T, order='C'), -horizontal[1])
-            else:
-                self._lid = (*horizontal, 0., 0., 0.)
-                self._lid_divergence = horizontal[1]
+        self._prepare_divergence(space, x, y)
+        self._prepare_lid(lifting, x, y, wx, wy)
 
         # Absorb the exact 1D mass inverses into the fixed projection factors.
         # Only use the integration-by-parts reduction at exact Gauss order.
@@ -164,18 +141,51 @@ class Quadrature:
                 cp.asarray(cho_solve_banded((mass.y, True), dy * wy)),
             )
         self._self_advection: cp.ndarray | None = None
-        self._flux: FluxExecution | None = None
+        self._graphs: FieldGraphs | None = None
         if use_flux:
-            from ._woodbury_cuda import FluxExecution
+            from ._field_graphs import FieldGraphs
 
             if self._lid is not None:
                 # Keep the original skew projection for the nonzero wall trace.
                 # The curl-space Riesz matrices have unit scale on both axes.
-                u, ux, uy, v, vx, vy = self._lid
-                adv = cp.stack((u*ux+v*uy, u*vx+v*vy))
+                u, ux, uy, v, dv_dx, dv_dy = self._lid
+                adv = cp.stack((u*ux+v*uy, u*dv_dx+v*dv_dy))
                 stress = cp.stack((u*u, u*v, v*v))
                 self._self_advection = .5*self._skew_projection(adv, stress)
-            self._flux = FluxExecution(2*self._size**2)
+            self._graphs = FieldGraphs(2*self._size**2)
+
+    def _prepare_divergence(self, space: Space, x: Array, y: Array) -> None:
+        """Use dense or parity-folded Legendre tables for the physical divergence."""
+        self._modal: tuple[cp.ndarray, cp.ndarray] | None = None
+        self._modal_fold: tuple[Values, Values] | None = None
+        self._modal_scale = -2/space.lx, -2/space.ly
+        if space.size >= 64:
+            lx = legendre_values(space.size+1, 2*x/space.lx-1)
+            ly = legendre_values(space.size+1, 2*y/space.ly-1)
+            if space.size >= _FOLD_MIN_SIZE:
+                self._modal_fold = Values(lx), Values(ly)
+            else:
+                self._modal = cp.asarray(lx), cp.asarray(ly)
+
+    def _prepare_lid(self, lifting: LidLifting | SolenoidalLid | None,
+                     x: Array, y: Array, wx: Array, wy: Array) -> None:
+        """Upload the boundary lift and its independent derivative samples once."""
+        self._lid: tuple[cp.ndarray | float, ...] | None = None
+        self._lid_divergence: cp.ndarray | float = 0.
+        self._weight: cp.ndarray | None = None
+        if lifting is not None:
+            self._weight = cp.asarray(np.outer(wx, wy))
+            gu, gx, gy, _ = lifting.samples(x, y)
+            horizontal = tuple(cp.asarray(a.T, order='C') for a in (gu, gx, gy))
+            if isinstance(lifting, SolenoidalLid):
+                _, gv = lifting.velocity(x, y)
+                _, _, hx, _ = lifting.derivatives(x, y)
+                # The curl lift has hy = -gx, hence no divergence contribution.
+                self._lid = (*horizontal, cp.asarray(gv.T, order='C'),
+                             cp.asarray(hx.T, order='C'), -horizontal[1])
+            else:
+                self._lid = (*horizontal, 0., 0., 0.)
+                self._lid_divergence = horizontal[1]
 
     def _sample(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
         assert self._dense is not None
@@ -187,10 +197,10 @@ class Quadrature:
 
     def _flux_divergence(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
         """Two velocity samples and both Cartesian Riesz loads for the curl space."""
-        assert self._dense is not None and self._derivative_riesz is not None and self._flux is not None
+        assert self._dense is not None and self._derivative_riesz is not None and self._graphs is not None
         x, y, _, _, rx, ry = self._dense
         dx, dy = self._derivative_riesz
-        mm = self._flux.matmul
+        mm = self._graphs.matmul
         cu, cv = velocity.reshape(2, self._size, self._size)
         u, v = mm(mm(x.T, cu), y), mm(mm(x.T, cv), y)
         lid = self._lid
@@ -206,13 +216,13 @@ class Quadrature:
         return (-variable if fixed is None else fixed-variable), work
 
     def close(self) -> None:
-        if self._flux is not None:
-            self._flux.close()
+        if self._graphs is not None:
+            self._graphs.close()
 
     def nonlinear(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
         """Riesz convection and, for a fixed lid, its contribution to skew work."""
-        if self._flux is not None:
-            return self._flux.run(self._flux_divergence, velocity)
+        if self._graphs is not None:
+            return self._graphs.flux(self._flux_divergence, velocity)
         if self._folded is not None:
             x, y = self._folded
             c = velocity.reshape(2, self._size, self._size)

@@ -44,7 +44,7 @@ class CudaLegendreMHDLid(CudaLegendreMHD):
             self._lid_diffusion = cp.asarray(lid_diffusion(lid, nu))
             if self._force_at is None:
                 self._force = self._force - self._lid_diffusion
-            self._flux.record_ready()
+            self._graphs.record_ready()
 
     def _force_load(self, time: float) -> cp.ndarray:
         if self._force_at is None:

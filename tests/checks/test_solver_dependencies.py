@@ -26,4 +26,6 @@ def test_numerics_do_not_own_run_storage_reports_or_experiment_commands(package)
             for module in modules:
                 if module.partition('.')[0] in forbidden:
                     violations.append(f'{path.relative_to(PROJECT)}:{node.lineno} imports {module}')
+                if package == 'solver_gpu' and module == 'solver.schemes.sdirk3_mrsav':
+                    violations.append(f'{path.relative_to(PROJECT)}:{node.lineno} use schemes.device_stage')
     assert not violations, '\n'.join(violations)

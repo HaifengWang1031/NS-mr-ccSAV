@@ -59,6 +59,9 @@ def test_energy_modes_and_two_shifted_columns_against_direct_quadrature():
     op.transverse[1, s.kmax, -1] *= .5
     _, checks = op.solve(damaged, 1., .001, 1.e-10)
     assert checks[:, 2].tolist() == [1., 0.]
+    _, named = op.solve_checked(damaged, 1., .001, 1.e-10)
+    np.testing.assert_array_equal(named.rows(np), checks)
+    assert not named.worst().valid
 
 
 def test_rotation_lorentz_and_induction_exchange_with_nonzero_wall_field():

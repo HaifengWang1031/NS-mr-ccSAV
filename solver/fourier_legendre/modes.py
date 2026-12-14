@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 from scipy.linalg import cholesky, solve_triangular, svd
 
+from ..column_checks import ColumnChecks
 from .space import Array, ChannelSpace, derivative
 
 
@@ -96,7 +97,12 @@ class Diagonal:
         return (self.xp.abs(modal).max(axis=(-2, -1)), self.xp.abs(physical).max(axis=(-2, -1)))
 
     def solve(self, rhs: Any, mass: float, viscosity: float, tol: float) -> tuple[Any, Any]:
-        """Each input row is a separate right-hand side in energy coordinates."""
+        """Preserve the public array layout for callers that consume packed rows."""
+        fields, checks = self.solve_checked(rhs, mass, viscosity, tol)
+        return fields, checks.rows(self.xp)
+
+    def solve_checked(self, rhs: Any, mass: float, viscosity: float, tol: float) -> tuple[Any, ColumnChecks]:
+        """Keep per-RHS metrics as arrays until a host transfer actually needs rows."""
         xp = self.xp
         denominator = mass+viscosity*self.rates
         fields = rhs/denominator
@@ -106,4 +112,4 @@ class Diagonal:
         constraint = xp.maximum(modal, physical).max(axis=1)
         valid = (xp.isfinite(fields).all(axis=1) & (residual <= tol)
                  & (constraint <= tol*(1+xp.abs(fields).max(axis=1))))
-        return fields, xp.stack((residual, constraint, valid, physical.max(axis=1)), axis=1)
+        return fields, ColumnChecks(residual, constraint, valid, physical.max(axis=1))

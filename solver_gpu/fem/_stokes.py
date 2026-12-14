@@ -10,7 +10,7 @@ from cupyx.scipy.sparse import csr_matrix
 from nvmath.sparse.advanced import DirectSolver, DirectSolverMatrixType
 
 from solver.fem import FEMModel
-from solver.schemes.sdirk3_mrsav import _DeviceLoads, _DeviceResponses
+from solver.schemes.device_stage import DeviceLoads, DeviceResponses
 
 from .._stage_arrays import combine, dot
 from ._assembly import shifted_system
@@ -91,7 +91,7 @@ class Stokes:
         result = self._mass.solver.solve()
         return result[:, :2].ravel(), result[:, 2:].ravel()
 
-    def solve(self, loads: cp.ndarray, shift: float) -> _DeviceResponses:
+    def solve(self, loads: cp.ndarray, shift: float) -> DeviceResponses:
         """Check both RHS independently, including all pressure rows and the integral gauge."""
         factor = self._factor(shift)
         cp.multiply(loads.T, self._scaling[:self.n, None], out=factor.rhs[:self.n])
@@ -118,4 +118,4 @@ class Stokes:
         finite = cp.isfinite(div(v)).all() & cp.isfinite(div(w)).all()
         checks = Checks(cp.maximum(weak.max(), coefficient), cp.maximum(gauge, continuity).max(),
                         finite, bounds, defect[:, 1], scale)
-        return _DeviceResponses(_DeviceLoads(loads[0], loads[1], checks), v, w, p, q)
+        return DeviceResponses(DeviceLoads(loads[0], loads[1], checks), v, w, p, q)

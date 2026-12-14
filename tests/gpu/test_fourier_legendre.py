@@ -69,6 +69,30 @@ def test_nonlinear_rejects_broadcast_into_graph_buffer(gpu):
         gpu.nonlinear(q[:1])
 
 
+def test_channel_graph_and_eager_batches_share_workspace_across_streams(cpu, cuda_modules, request):
+    cp, create = cuda_modules
+    gpu = create(cpu, graph=True)
+    request.addfinalizer(gpu.close)
+    streams = [cp.cuda.Stream(non_blocking=True) for _ in range(2)]
+    columns = 1.e-4*np.random.default_rng(479).normal(size=(3, cpu.size))
+    inputs = cp.asarray(columns)
+    ready = cp.cuda.get_current_stream().record()
+    saved = []
+    # Only the one- and two-column checks use graphs. Interpose an eager batch.
+    for i, count in enumerate((1, 3, 2)):
+        stream = streams[i % 2]
+        stream.wait_event(ready)
+        with stream:
+            load = gpu.nonlinear(inputs[i])
+            modal, physical = gpu.op.checks(inputs[:count])
+            saved.append((load, modal, physical))
+    gpu.close()  # Must wait for all workspace users, without destroying returned arrays.
+    for i, (load, modal, physical) in enumerate(saved):
+        np.testing.assert_allclose(load.get(), cpu.nonlinear(columns[i]), atol=1.e-12, rtol=1.e-11)
+        assert modal.shape == physical.shape == ((1, 3, 2)[i], 2)
+        assert float(modal.max()) < 1.e-10 and float(physical.max()) < 1.e-10
+
+
 def test_unequal_steps_keep_both_fields_and_embedded_states(cpu, gpu):
     initial = 1.e-4*np.random.default_rng(942).normal(size=cpu.size)
     host = cpu.state(.25, initial, r=.01)

@@ -8,6 +8,29 @@ from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 from tests.references.ode import ODEModel, State
 
 
+def test_failed_trial_observer_keeps_the_previous_committed_node():
+    model = ODEModel()
+    initial = State(0., model.exact(0.))
+    control = PIController(atol=1., rtol=0., max_step=.01)
+    accepted = []
+    observed = []
+
+    def observe(record):
+        observed.append(record['accepted'])
+        if len(observed) == 2:
+            raise RuntimeError('before commit')
+
+    result = integrate_adaptive(
+        model, make_scheme('sdirk3'), initial, .03, .01, controller=control,
+        retain_history=False, on_attempt=observe, on_advance=lambda r: accepted.append(r.continuation),
+    )
+    assert result.status == 'failed' and 'Trial observer failed' in result.error
+    assert observed == [True, True] and result.attempted_steps == 2
+    assert result.final.t == .01 and result.accepted_steps == 1
+    assert accepted == [result.continuation] and result.continuation.attempted_steps == 1
+    assert result.attempts[0]['t'] == .01
+
+
 def test_bounded_history_and_joint_pi_continuation_keep_the_natural_trajectory():
     model = ODEModel()
     initial = State(0., model.exact(0.))

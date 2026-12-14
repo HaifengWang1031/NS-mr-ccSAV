@@ -34,6 +34,24 @@ class StageSummary[T](NamedTuple):
         return cp.stack(self[:-1] if self.continuity is None else tuple(self))
 
 
+class PendingStage(NamedTuple):
+    """A device pressure and one packed diagnostic row pending trial completion."""
+
+    pressure: cp.ndarray
+    metrics: cp.ndarray
+    divergence: cp.ndarray | None = None  # MAC scalar or Fourier per-field values for node diagnostics.
+
+
+def download_stage_records(stages: list[PendingStage], *, backend: str, equation: str = 'Stokes',
+                           constraint: str = 'continuity') -> list[Stage]:
+    """Transfer the complete trial's scalar rows once, retaining device pressure arrays."""
+    import cupy as cp
+
+    rows = cp.stack([stage.metrics for stage in stages]).get()
+    return checked_stage_records(rows, (stage.pressure for stage in stages),
+                                 backend=backend, equation=equation, constraint=constraint)
+
+
 def checked_stage_records(rows: np.ndarray, pressures: Iterable[cp.ndarray], *,
                           backend: str, equation: str = 'Stokes',
                           constraint: str = 'continuity') -> list[Stage]:

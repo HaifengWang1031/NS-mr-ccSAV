@@ -131,6 +131,8 @@ MAC 对照采用相同初态、压降、步长和普通 SDIRK3。在 $T=1$ 用 1
 安装仓库的 `gpu-fem` 可选环境。`CudaFourierLegendreMHD(model, graph=True)` 从同一个 CPU
 模型建立设备表，仅接收默认定常驱动和三阶 SAV。`upload_state` 和 `download_state` 显式传输节点，
 结束调用 `close()`。图重放覆盖非线性和散度检查，移位及标量校正仍随当前试步计算。
+单列和双列检查在建模时捕获，更多列直接计算。顺序切换 CUDA 流时，两条路径共用
+[工作区完成事件](architecture-cuda.md#图捕获重放和释放)。外部输入的就绪顺序由调用者保证。
 下面各命令从仓库根目录执行，使用不同的新运行编号。CPU 单线程基准需限制 BLAS 线程。
 
 ```sh

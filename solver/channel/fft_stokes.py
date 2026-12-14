@@ -26,7 +26,8 @@ class _Band:
     def solve(self, rhs: np.ndarray) -> np.ndarray:
         result, info = zgbtrs(self.lu, self.bandwidth, self.bandwidth,
                              np.asfortranarray(rhs, dtype=complex), self.pivots, overwrite_b=True)
-        if info != 0: raise RuntimeError(f'Channel band solve info={info}')
+        if info != 0:
+            raise RuntimeError(f'Channel band solve info={info}')
         return result
 
 
@@ -42,7 +43,8 @@ def _lapack_band(matrix: sp.spmatrix, bandwidth: int) -> np.ndarray:
 
 def _factor(ab: np.ndarray, bandwidth: int) -> _Band:
     lu, pivots, info = zgbtrf(ab, bandwidth, bandwidth, overwrite_ab=True)
-    if info != 0: raise RuntimeError(f'Channel band factorization info={info}')
+    if info != 0:
+        raise RuntimeError(f'Channel band factorization info={info}')
     return _Band(lu, pivots, bandwidth)
 
 
@@ -79,7 +81,8 @@ class FFTStokes:
         order = []
         for j in range(ny):
             order.extend([j, 2*ny-1+j])
-            if j < ny-1: order.append(ny+j)
+            if j < ny-1:
+                order.append(ny+j)
         ordering = np.array(order)
         self._velocity_positions = np.argsort(ordering)[:2*ny-1]
         self._zero_diffusion = _lapack_band(ku, 1)
@@ -93,7 +96,8 @@ class FFTStokes:
         self._constraints = _lapack_band(constraints[ordering, :][:, ordering], 3)
         theta = 2*np.pi*np.arange(1, grid.nx//2+1)/grid.nx
         self._dx = (np.exp(1j*theta)-1)/grid.hx
-        if grid.nx % 2 == 0: self._dx[-1] = -2/grid.hx
+        if grid.nx % 2 == 0:
+            self._dx[-1] = -2/grid.hx
         self._kx = 4*np.sin(theta/2)**2/grid.hx**2
 
     def _factors(self, mass: float, viscosity: float) -> tuple[_Band, list[_Band]]:
@@ -124,7 +128,8 @@ class FFTStokes:
             self.cache[key] = zero, modes
             self.factorizations += 1
             self.factorization_seconds += perf_counter()-start
-            if len(self.cache) > self.cache_size: self.cache.popitem(last=False)
+            if len(self.cache) > self.cache_size:
+                self.cache.popitem(last=False)
         self.cache.move_to_end(key)
         return self.cache[key]
 
@@ -148,7 +153,7 @@ class FFTStokes:
         velocity_hat[ny:, 0] = 0.
         pressure_hat = np.zeros((grid.ny, grid.nx//2+1, columns), dtype=complex)
         velocity_hat[:grid.ny, 0] = zero.solve(fu[:, 0])
-        # Dy v=0 and v at both walls=0 imply v_0=0; G_y p_0=fv_0.
+        # Dy v=0 and v at both walls=0 imply v_0=0 and G_y p_0=fv_0.
         pressure_hat[1:, 0] = grid.hy*np.cumsum(fv[:, 0], axis=0)
         pressure_hat[:, 0] -= pressure_hat[:, 0].mean(axis=0)
 

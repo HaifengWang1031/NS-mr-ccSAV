@@ -12,7 +12,8 @@ from solver.spectral.magnetic import MagneticSolver as HostSolver
 from solver.spectral.magnetic import _Axis as HostAxis
 from solver.spectral.magnetic import _finite
 
-from ._woodbury_cuda import BatchBLAS, BatchExecution, BoundaryCholesky
+from .._batch_blas import BatchBLAS, BoundaryCholesky
+from .._cuda_graph import GraphExecution
 
 
 class _Axis:
@@ -61,7 +62,7 @@ class MagneticSolver:
         self._key: tuple[float, float] | None = None
         self._factors: _Factors | None = None
         self._blas: BatchBLAS | None = None
-        self._execution = BatchExecution()
+        self._execution = GraphExecution()
         # Replay reads these scalars at fixed addresses, including after a rejected step.
         self._mass = cp.empty((), dtype=cp.float64)
         self._viscosity = cp.empty((), dtype=cp.float64)
@@ -172,7 +173,7 @@ class MagneticSolver:
                 self.factorizations += 1
             # The shared graph helper expects (modes, columns). Each replay
             # copies the result out before the workspace is reused.
-            result = self._execution.run(self._refined, rhs.T).T
+            result = self._execution.run_pair(self._refined, rhs.T).T
             self.solves += 2
             return result[:, :-1], result[:, -1]
 

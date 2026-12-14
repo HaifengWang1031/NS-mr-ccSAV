@@ -1,4 +1,5 @@
 """Closed-TE NACA0012 geometry, optional Gmsh meshing, saved-mesh validation."""
+
 from typing import Any
 
 import numpy as np
@@ -78,6 +79,43 @@ def validate_airfoil_mesh(mesh: MeshTri, polygon: np.ndarray,
             'min_angle_deg': float(np.rad2deg(minimum_angle))}
 
 
+def _airfoil_curves(geo: Any, rectangle: np.ndarray, polygon: np.ndarray) -> dict[str, list[int]]:
+    """Create a perforated plane and keep its Gmsh curve tags by boundary condition."""
+    xmin, xmax, ymin, ymax = rectangle
+    outer = [geo.addPoint(float(x), float(y), 0.) for x, y in
+             [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)]]
+    lines = [geo.addLine(outer[i], outer[(i+1) % 4]) for i in range(4)]
+    foil = [geo.addPoint(float(x), float(y), 0.) for x, y in polygon]
+    foil_lines = [geo.addLine(foil[i], foil[(i+1) % len(foil)]) for i in range(len(foil))]
+    geo.addPlaneSurface([geo.addCurveLoop(lines), geo.addCurveLoop(foil_lines)])
+    geo.synchronize()
+    return {'inlet': [lines[3]], 'outlet': [lines[1]], 'walls': [lines[0], lines[2]],
+            'airfoil': foil_lines}
+
+
+def _read_mesh(mesh_api: Any, groups: dict[str, list[int]]) -> MeshTri:
+    """Map Gmsh node tags to used vertices, then map each segment to a mesh facet."""
+    tags, coordinates, _ = mesh_api.getNodes()
+    order = np.argsort(tags)
+    tags, p = tags[order], np.asarray(coordinates).reshape(-1, 3)[order, :2]
+    _, connectivity = mesh_api.getElementsByType(2)
+    t = np.searchsorted(tags, np.asarray(connectivity).reshape(-1, 3))
+    used = np.unique(t)
+    remap = np.full(len(p), -1, dtype=int)
+    remap[used] = np.arange(len(used))
+    mesh = MeshTri(p[used].T.copy(), remap[t].T.copy())
+    facet_map = {tuple(sorted(edge)): i for i, edge in enumerate(mesh.facets.T)}
+    boundary_groups = {}
+    for name, curves in groups.items():
+        segments: list[int] = []
+        for curve in curves:
+            _, nodes = mesh_api.getElementsByType(1, curve)
+            indices = remap[np.searchsorted(tags, np.asarray(nodes).reshape(-1, 2))]
+            segments.extend(facet_map[tuple(sorted(edge))] for edge in indices)
+        boundary_groups[name] = np.sort(np.asarray(segments, dtype=np.int32))
+    return mesh.with_boundaries(boundary_groups)
+
+
 def make_airfoil_mesh(*, chord: float = 1., angle: float = 10., gap_ratio: float = .02,
                       surface_points: int = 120, far_size: float = .4,
                       layer_cells: int = 4,
@@ -113,18 +151,9 @@ def make_airfoil_mesh(*, chord: float = 1., angle: float = 10., gap_ratio: float
         gmsh.option.setNumber('General.Terminal', 0)
         gmsh.option.setNumber('General.NumThreads', 1)
         gmsh.model.add('hele_shaw_airfoil')
-        geo = gmsh.model.geo
-        outer = [geo.addPoint(float(x), float(y), 0.) for x, y in
-                 [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)]]
-        lines = [geo.addLine(outer[i], outer[(i+1) % 4]) for i in range(4)]
-        foil = [geo.addPoint(float(x), float(y), 0.) for x, y in polygon]
-        foil_lines = [geo.addLine(foil[i], foil[(i+1) % len(foil)]) for i in range(len(foil))]
-        geo.addPlaneSurface([geo.addCurveLoop(lines), geo.addCurveLoop(foil_lines)])
-        geo.synchronize()
-        groups = {'inlet': [lines[3]], 'outlet': [lines[1]], 'walls': [lines[0], lines[2]],
-                  'airfoil': foil_lines}
+        groups = _airfoil_curves(gmsh.model.geo, rectangle, polygon)
         distance = gmsh.model.mesh.field.add('Distance')
-        gmsh.model.mesh.field.setNumbers(distance, 'CurvesList', foil_lines)
+        gmsh.model.mesh.field.setNumbers(distance, 'CurvesList', groups['airfoil'])
         gmsh.model.mesh.field.setNumber(distance, 'Sampling', 100)
         size = gmsh.model.mesh.field.add('MathEval')
         hmin = chord*gap_ratio/(np.sqrt(10)*layer_cells)
@@ -148,25 +177,7 @@ def make_airfoil_mesh(*, chord: float = 1., angle: float = 10., gap_ratio: float
             gmsh.option.setNumber(key, 0)
         gmsh.option.setNumber('Mesh.Algorithm', 6)
         gmsh.model.mesh.generate(2)
-        tags, coordinates, _ = gmsh.model.mesh.getNodes()
-        order = np.argsort(tags)
-        tags, p = tags[order], np.asarray(coordinates).reshape(-1, 3)[order, :2]
-        _, connectivity = gmsh.model.mesh.getElementsByType(2)
-        t = np.searchsorted(tags, np.asarray(connectivity).reshape(-1, 3))
-        used = np.unique(t)
-        remap = np.full(len(p), -1, dtype=int)
-        remap[used] = np.arange(len(used))
-        mesh = MeshTri(p[used].T.copy(), remap[t].T.copy())
-        facet_map = {tuple(sorted(edge)): i for i, edge in enumerate(mesh.facets.T)}
-        boundary_groups = {}
-        for name, curves in groups.items():
-            segments: list[int] = []
-            for curve in curves:
-                _, nodes = gmsh.model.mesh.getElementsByType(1, curve)
-                indices = remap[np.searchsorted(tags, np.asarray(nodes).reshape(-1, 2))]
-                segments.extend(facet_map[tuple(sorted(edge))] for edge in indices)
-            boundary_groups[name] = np.sort(np.asarray(segments, dtype=np.int32))
-        mesh = mesh.with_boundaries(boundary_groups)
+        mesh = _read_mesh(gmsh.model.mesh, groups)
     finally:
         gmsh.finalize()
     validate_airfoil_mesh(mesh, polygon, tuple(rectangle))

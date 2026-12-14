@@ -28,7 +28,8 @@ def _petsc() -> Any:
 
 def _matrix(PETSc: Any, values: Any) -> tuple[Any, Any]:
     csr = values.tocsr(copy=True)
-    csr.sum_duplicates();csr.sort_indices()
+    csr.sum_duplicates()
+    csr.sort_indices()
     csr.indptr = np.asarray(csr.indptr, dtype=PETSc.IntType)
     csr.indices = np.asarray(csr.indices, dtype=PETSc.IntType)
     return PETSc.Mat().createAIJ(size=csr.shape,
@@ -59,7 +60,10 @@ class _AMGInverse:
         return self.value.getArray(readonly=True).copy()
 
     def close(self) -> None:
-        self.ksp.destroy();self.rhs.destroy();self.value.destroy();self.matrix.destroy()
+        self.ksp.destroy()
+        self.rhs.destroy()
+        self.value.destroy()
+        self.matrix.destroy()
 
 
 class _BlockPreconditioner:
@@ -87,7 +91,8 @@ class _BlockPreconditioner:
         if gauge:
             # Anchor only the auxiliary pressure preconditioner, not an original
             # equation. The outer system retains every B row and its mean gauge.
-            free = np.ones(self.np);free[0] = 0.
+            free = np.ones(self.np)
+            free[0] = 0.
             pressure_operator = (sp.diags(free) @ pressure_operator @ sp.diags(free)
                                  +sp.diags(1-free)).tocsc()
         started = perf_counter()
@@ -170,7 +175,9 @@ class PETScStokes:
         self.ksp.setGMRESRestart(80)
         self.ksp.setTolerances(rtol=1e-12, atol=0., max_it=400)
         self.ksp.setErrorIfNotConverged(False)
-        pc = self.ksp.getPC();pc.setType('python');pc.setPythonContext(self.block)
+        pc = self.ksp.getPC()
+        pc.setType('python')
+        pc.setPythonContext(self.block)
         size = mass.shape[0]+divergence.shape[0]+int(pressure_gauge)
         self.rhs = PETSc.Vec().createSeq(size, comm=PETSc.COMM_SELF)
         self.value = self.rhs.duplicate()
@@ -214,7 +221,9 @@ class PETScStokes:
         return {**self.stats, **self.block.stats}
 
     def close(self) -> None:
-        self.ksp.destroy();self.rhs.destroy();self.value.destroy()
+        self.ksp.destroy()
+        self.rhs.destroy()
+        self.value.destroy()
         if self.matrix is not None:
             self.matrix.destroy()
         self.block.close()

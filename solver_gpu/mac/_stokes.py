@@ -187,6 +187,20 @@ def _axis(n: int, h: float) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
     return pressure_edges, derivative, first[1:]*derivative
 
 
+def _converged_rows(mask: int, residuals: np.ndarray, targets: np.ndarray) -> int:
+    """Return the active rows whose squared residual has reached its target."""
+    found = 0
+    for row, value in enumerate(residuals):
+        bit = 1 << row
+        if not mask & bit:
+            continue
+        if not (isfinite(value) and value >= 0.):
+            raise RuntimeError('Non-finite residual or breakdown in wall Stokes PCG')
+        if value <= targets[row]:
+            found |= bit
+    return found
+
+
 class WallStokes:
     """Batched free-slip diagonalization with exact no-slip wall correction.
 
@@ -272,17 +286,6 @@ class WallStokes:
                                   _RTOL_SQUARED), shared_mem=shared,
             )
 
-        def converged(mask: int) -> int:
-            found = 0
-            for row, value in enumerate(norm2.get()):
-                bit = 1 << row
-                if mask & bit:
-                    if not (isfinite(value) and value >= 0.):
-                        raise RuntimeError('Non-finite residual or breakdown in wall Stokes PCG')
-                    if value <= targets[row]:
-                        found |= bit
-            return found
-
         active = (1 << cols) - 1
         reset(active, restart=False)
         start = norm2.get()
@@ -302,14 +305,14 @@ class WallStokes:
                 blocks, threads, (ap, self._inv_diag, cutoff, x, r, p, rho, norm2,
                                   width, np.int32(active)), shared_mem=shared,
             )
-            candidates = active if iteration == _MAX_ITERATIONS else converged(active)
+            candidates = active if iteration == _MAX_ITERATIONS else _converged_rows(active, norm2.get(), targets)
             if candidates:
                 # Accept on b-Ax, not only the recursively updated residual.
                 # Restart any false candidate from b-Ax. At the cap check
                 # every row in case recurrence error hid true convergence.
                 self._action(x, ap, candidates)
                 reset(candidates, restart=True)
-                active &= ~converged(candidates)
+                active &= ~_converged_rows(candidates, norm2.get(), targets)
         if active:
             raise RuntimeError(f'Wall Stokes PCG did not converge in {_MAX_ITERATIONS} iterations')
         return count

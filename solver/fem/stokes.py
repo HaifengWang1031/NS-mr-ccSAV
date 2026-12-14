@@ -8,8 +8,19 @@ from typing import Any, NamedTuple
 import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.linalg import LinearOperator, gmres, splu
+
 from .ordering import PermutedFactor, nested_dissection
 from .space import Array
+
+
+class _System(NamedTuple):
+    """One exact shift and all columns, including prescribed divergence and gauge."""
+    key: tuple[float, float]
+    matrix: Any
+    rhs: Array
+    coefficients: Array | None  # Absent if the caller supplied weak loads directly.
+    load: Array
+    prescribed: Array
 
 
 class _Checks(NamedTuple):
@@ -18,6 +29,14 @@ class _Checks(NamedTuple):
     continuity: Array
     gauge: Array
     coefficient: Array
+
+    def valid(self, tolerance: float) -> bool:
+        return all(np.isfinite(value).all() and np.all(value <= tolerance) for value in self)
+
+
+class _Candidate(NamedTuple):
+    fields: Array
+    checks: _Checks
 
 
 @dataclass
@@ -110,12 +129,10 @@ class FEMStokes:
             self._matrix_key = key
         return self._current_matrix
 
-    def _factor(self, key: tuple[float, float], matrix: Any, *, robust: bool = False) -> Any:
-        factor: Any = None
-        last_error = None
+    def _prepare_ordering(self, matrix: Any) -> None:
         use_metis = self.ordering == 'metis' or (self.ordering == 'auto'
                     and self.factor_backend == 'superlu' and matrix.shape[0] >= 20000)
-        if use_metis and not robust and not self._ordering_attempted:
+        if use_metis and not self._ordering_attempted:
             self._ordering_attempted = True
             self._stats['ordering_preparations'] += 1
             start = perf_counter()
@@ -128,6 +145,31 @@ class FEMStokes:
                 self._stats['fallbacks'] += 1
             finally:
                 self._stats['ordering_wall_seconds'] += perf_counter()-start
+
+    def _build_factor(self, matrix: Any, ordering: str, pivot: float) -> Any:
+        """Build one factor. An external permutation must also wrap every solve."""
+        if ordering == 'PARDISO':
+            from .pardiso import PardisoFactor
+            raw = PardisoFactor(matrix, self.threads)
+            self._stats['pardiso_factorizations'] += 1
+        else:
+            if ordering == 'NATURAL':
+                assert self._permutation is not None
+                matrix = matrix[self._permutation][:, self._permutation].tocsc()
+            raw = splu(matrix, permc_spec=ordering, diag_pivot_thresh=pivot)
+        self._stats['factor_nnz_peak'] = max(self._stats['factor_nnz_peak'], int(getattr(raw, 'nnz', 0)))
+        if ordering != 'NATURAL':
+            return raw
+        assert self._permutation is not None
+        factor = PermutedFactor(raw, self._permutation)
+        self._stats['metis_factorizations'] += 1
+        return factor
+
+    def _factor(self, key: tuple[float, float], matrix: Any, *, robust: bool = False) -> Any:
+        factor: Any = None
+        last_error = None
+        if not robust:
+            self._prepare_ordering(matrix)
         choices = [('COLAMD', 1.)] if robust else [('MMD_AT_PLUS_A', 0.), ('COLAMD', 1.)]
         if not robust and self._permutation is not None:
             choices.insert(0, ('NATURAL', 0.))
@@ -137,20 +179,7 @@ class FEMStokes:
             start = perf_counter()
             self._stats['factorizations'] += 1
             try:
-                if ordering == 'PARDISO':
-                    from .pardiso import PardisoFactor
-                    raw = PardisoFactor(matrix, self.threads)
-                    self._stats['pardiso_factorizations'] += 1
-                else:
-                    ordered = matrix if ordering != 'NATURAL' else matrix[self._permutation][:, self._permutation].tocsc()
-                    raw = splu(ordered, permc_spec=ordering, diag_pivot_thresh=pivot)
-                self._stats['factor_nnz_peak'] = max(self._stats['factor_nnz_peak'], int(getattr(raw, 'nnz', 0)))
-                if ordering == 'NATURAL':
-                    assert self._permutation is not None
-                    factor = PermutedFactor(raw, self._permutation)
-                    self._stats['metis_factorizations'] += 1
-                else:
-                    factor = raw
+                factor = self._build_factor(matrix, ordering, pivot)
             except RuntimeError as error:
                 last_error = error
             finally:
@@ -180,27 +209,23 @@ class FEMStokes:
         finally:
             self._stats['solve_wall_seconds'] += perf_counter()-start
 
-    def _checks(self, solved: Array, rhs: Array | None, load: Array, prescribed: Array,
-                key: tuple[float, float]) -> _Checks:
+    def _checks(self, solved: Array, system: _System) -> _Checks:
+        rhs, load = system.coefficients, system.load
         if not np.isfinite(solved).all():
             bad = np.full(load.shape[1], np.inf)
             return _Checks(bad, bad, bad, bad)
         nv, npres = self.mass.shape[0], self.divergence.shape[0]
         velocity, pressure = solved[:nv], solved[nv:nv+npres]
-        mass, viscosity = key
+        mass, viscosity = system.key
         defect = mass*(self.mass @ velocity)+viscosity*(self.stiffness @ velocity) \
             - self.divergence.T @ pressure-load
         weak = np.max(np.abs(defect), axis=0)/(1+np.max(np.abs(load), axis=0))
         # This independent complete Bv check cannot be hidden by a gauge multiplier.
-        continuity = np.max(np.abs(self.divergence @ velocity-prescribed), axis=0)
+        continuity = np.max(np.abs(self.divergence @ velocity-system.prescribed), axis=0)
         gauge = np.abs(self.pressure_weights @ pressure) if self.pressure_gauge else np.zeros(load.shape[1])
         rhs_norm = self.load_norm_lower_bound(load) if rhs is None else np.max(np.abs(rhs), axis=0)
         coefficient = np.max(np.abs(self._mass_solve(defect)), axis=0)/(1+rhs_norm)
         return _Checks(weak, continuity, gauge, coefficient)
-
-    @staticmethod
-    def _valid(checks: _Checks, tolerance: float) -> bool:
-        return all(np.isfinite(value).all() and np.all(value <= tolerance) for value in checks)
 
     def _anchor(self, key: tuple[float, float]) -> Any | None:
         eligible = [old for old in self.cache if old[0] == key[0] and old[1] > 0. and key[1] > 0.
@@ -212,8 +237,7 @@ class FEMStokes:
         self.cache.move_to_end(anchor)
         return factor
 
-    def _refine(self, key: tuple[float, float], matrix: Any, system_rhs: Array,
-                rhs: Array | None, load: Array, prescribed: Array) -> tuple[Array | None, _Checks | None]:
+    def _refine(self, system: _System, limit: float) -> _Candidate | None:
         """Correct all RHS together with an old LU, accepting only the exact current equations.
 
         The cheap diagonal-scaled residual only screens when to run the complete
@@ -221,14 +245,14 @@ class FEMStokes:
         the consistent-mass coefficient check. Stagnation or failure falls back
         to the original Krylov path, then a fresh checked factorization.
         """
-        factor = self._anchor(key)
+        factor = self._anchor(system.key)
         if factor is None:
-            return None, None
-        result = np.zeros_like(system_rhs)
-        residual = system_rhs.copy()
+            return None
+        result = np.zeros_like(system.rhs)
+        residual = system.rhs.copy()
+        rhs, load = system.coefficients, system.load
         nv = self.mass.shape[0]
         denominator = 1.+(self.load_norm_lower_bound(load) if rhs is None else np.max(np.abs(rhs), axis=0))
-        limit = min(self.tolerance*.1, 1e-10)
         previous = np.inf
         try:
             for _ in range(8):
@@ -236,21 +260,21 @@ class FEMStokes:
                 self._stats['defect_iterations'] += 1
                 if not np.isfinite(result).all():
                     break
-                residual = system_rhs-matrix @ result
+                residual = system.rhs-system.matrix @ result
                 cheap = np.max(np.abs(self._row_scale[:nv, None]*residual[:nv]), axis=0)/denominator
                 norm = float(np.max(cheap))
                 if norm <= self._mass_row_bound*limit:
-                    checks = self._checks(result, rhs, load, prescribed, key)
-                    if self._valid(checks, limit):
+                    checks = self._checks(result, system)
+                    if checks.valid(limit):
                         self._stats['defect_solves'] += 1
-                        return result, checks
+                        return _Candidate(result, checks)
                 if norm >= .9*previous:
                     break
                 previous = norm
         except (RuntimeError, ValueError, FloatingPointError):
             pass
         self._stats['defect_failures'] += 1
-        return None, None
+        return None
 
     def _recycle(self, key: tuple[float, float], matrix: Any, system_rhs: Array) -> Array | None:
         # Exact current matrix; an old nearby factor is only a preconditioner, never a quantized shift.
@@ -282,6 +306,83 @@ class FEMStokes:
         except (RuntimeError, ValueError, FloatingPointError):
             return None
         return result
+
+    def _try_recycled(self, system: _System) -> _Candidate | None:
+        """An old factor is only a preconditioner. Check the current shift more tightly."""
+        limit = min(self.tolerance*.1, 1e-10)
+        candidate = self._refine(system, limit)
+        if candidate is None:
+            fields = self._recycle(system.key, system.matrix, system.rhs)
+            if fields is None:
+                return None
+            candidate = _Candidate(fields, self._checks(fields, system))
+        if not candidate.checks.valid(limit):
+            self._stats['recycle_refreshes'] += 1
+            return None
+        self._stats['recycled_solves'] += 1
+        return candidate
+
+    def _try_multigrid(self, system: _System) -> _Candidate | None:
+        """Correct the full mixed defect at most twice before falling back to LU."""
+        self._stats['petsc_attempts'] += 1
+        mass, viscosity = system.key
+
+        def solve(rhs: Array) -> Array:
+            return self._multigrid.solve(system.matrix, rhs, mass=mass, viscosity=viscosity)
+
+        try:
+            fields = solve(system.rhs)
+            checks = self._checks(fields, system)
+            for _ in range(2):
+                if checks.valid(self.tolerance):
+                    break
+                self._stats['petsc_refinements'] += 1
+                fields += solve(system.rhs - system.matrix @ fields)
+                checks = self._checks(fields, system)
+            if checks.valid(self.tolerance):
+                self._stats['petsc_checked_solves'] += 1
+                return _Candidate(fields, checks)
+        except RuntimeError:
+            pass  # A failed iteration and an inaccurate solution both require LU.
+        self._stats['petsc_fallbacks'] += 1
+        self._stats['fallbacks'] += 1
+        return None
+
+    def _direct(self, system: _System) -> _Candidate:
+        """Reuse the exact shift or factor it. Retry a failed fast solve with pivoting."""
+        key = system.key
+        factor = self.cache[key] if key in self.cache else self._factor(key, system.matrix)
+        try:
+            fields = self._solve_factor(factor, system.rhs)
+        except RuntimeError:
+            if key in self._robust:
+                raise
+            return self._robust_solve(system)
+        checks = self._checks(fields, system)
+        if not checks.valid(self.tolerance) and key not in self._robust:
+            return self._robust_solve(system)
+        return _Candidate(fields, checks)
+
+    def _robust_solve(self, system: _System) -> _Candidate:
+        self._stats['fallbacks'] += 1
+        factor = self._factor(system.key, system.matrix, robust=True)
+        fields = self._solve_factor(factor, system.rhs)
+        return _Candidate(fields, self._checks(fields, system))
+
+    def _solve_system(self, system: _System) -> _Candidate:
+        """PETSc has first choice when requested. Recycling only applies on a cache miss."""
+        if self.backend == 'petsc':
+            candidate = self._try_multigrid(system)
+            if candidate is not None:
+                return candidate
+        elif system.key in self.cache:
+            self._stats['cache_hits'] += 1
+            self.cache.move_to_end(system.key)
+        elif self.backend == 'recycled':
+            candidate = self._try_recycled(system)
+            if candidate is not None:
+                return candidate
+        return self._direct(system)
 
     def load_norm_lower_bound(self, load: Array) -> Any:
         """Lower bound for ||M^-1 F||_inf, columnwise for batched loads."""
@@ -322,62 +423,9 @@ class FEMStokes:
         system_rhs = np.vstack([load, prescribed])
         if self.pressure_gauge:
             system_rhs = np.vstack([system_rhs, np.zeros((1, len(columns)))])
-        solved, checks = None, None
-        if self.backend == 'petsc':
-            self._stats['petsc_attempts'] += 1
-            try:
-                solved = self._multigrid.solve(matrix, system_rhs, mass=mass, viscosity=viscosity)
-                checks = self._checks(solved, checked_rhs, load, prescribed, key)
-                # A Krylov norm is not the original coefficient criterion. Correct
-                # the exact mixed defect before resorting to a global LU; each
-                # correction retains every continuity row and the same gauge.
-                for _ in range(2):
-                    if self._valid(checks, self.tolerance):
-                        break
-                    self._stats['petsc_refinements'] += 1
-                    defect = system_rhs-matrix @ solved
-                    solved += self._multigrid.solve(matrix, defect, mass=mass, viscosity=viscosity)
-                    checks = self._checks(solved, checked_rhs, load, prescribed, key)
-                if self._valid(checks, self.tolerance):
-                    self._stats['petsc_checked_solves'] += 1
-                else:
-                    solved, checks = None, None
-            except RuntimeError:
-                solved, checks = None, None
-            if solved is None:
-                self._stats['petsc_fallbacks'] += 1
-                self._stats['fallbacks'] += 1
-        elif key in self.cache:
-            self._stats['cache_hits'] += 1
-            self.cache.move_to_end(key)
-        elif self.backend == 'recycled':
-            solved, checks = self._refine(key, matrix, system_rhs, checked_rhs, load, prescribed)
-            if solved is None:
-                solved = self._recycle(key, matrix, system_rhs)
-            if solved is not None:
-                if checks is None:
-                    checks = self._checks(solved, checked_rhs, load, prescribed, key)
-                if self._valid(checks, min(self.tolerance*.1, 1e-10)):
-                    self._stats['recycled_solves'] += 1
-                else:
-                    solved, checks = None, None
-                    self._stats['recycle_refreshes'] += 1
-        if solved is None:
-            factor = self.cache[key] if key in self.cache else self._factor(key, matrix)
-            try:
-                solved = self._solve_factor(factor, system_rhs)
-            except RuntimeError:
-                if key in self._robust:
-                    raise
-                self._stats['fallbacks'] += 1
-                solved = self._solve_factor(self._factor(key, matrix, robust=True), system_rhs)
-            checks = self._checks(solved, checked_rhs, load, prescribed, key)
-        assert checks is not None
-        if not self._valid(checks, self.tolerance) and key not in self._robust:
-            self._stats['fallbacks'] += 1
-            solved = self._solve_factor(self._factor(key, matrix, robust=True), system_rhs)
-            checks = self._checks(solved, checked_rhs, load, prescribed, key)
-        if not self._valid(checks, self.tolerance):
+        system = _System(key, matrix, system_rhs, checked_rhs, load, prescribed)
+        solved, checks = self._solve_system(system)
+        if not checks.valid(self.tolerance):
             raise RuntimeError(f'FEM Stokes residual={np.max(checks.weak):.3e}, '
                                f'continuity={np.max(checks.continuity):.3e}, '
                                f'pressure integral={np.max(checks.gauge):.3e}, '

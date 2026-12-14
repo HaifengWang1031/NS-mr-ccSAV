@@ -12,10 +12,12 @@ from numpy.typing import NDArray
 from solver.core import Stage, State
 from solver.fourier import FourierSpace, MHDState
 
+from .._state import DeviceSolution
+
 if TYPE_CHECKING:
     import cupy as cp
 
-    from ._stage_ops import StageOps
+    from solver.schemes.device_stage import DeviceStage
 
 _Real = NDArray[np.float64]
 _Spectrum = NDArray[np.complex128]
@@ -31,14 +33,6 @@ class _Resident:
     scalar: cp.ndarray
     owner: object
     divergences: tuple[float, ...] | None = None
-
-
-@dataclass(slots=True)
-class _Solution:
-    velocity: cp.ndarray
-    pressure: cp.ndarray
-    residual: float
-    divergence_inf: float
 
 
 class _Periodic(ABC):
@@ -178,7 +172,7 @@ class _Periodic(ABC):
         with self._device:
             return bool(self._cp.isfinite(self._spectrum(velocity)).all())
 
-    def _sdirk3_mrsav_device(self, state: _Resident) -> StageOps:
+    def _sdirk3_mrsav_device(self, state: _Resident) -> DeviceStage:
         from ._stage_ops import StageOps
 
         self.vector(state)
@@ -195,10 +189,10 @@ class _Periodic(ABC):
             self._ops.validate(z, coordinates=True)
             return self._nonlinear(z)
 
-    def solve(self, rhs: cp.ndarray, *, mass: float, viscosity: float) -> _Solution:
+    def solve(self, rhs: cp.ndarray, *, mass: float, viscosity: float) -> DeviceSolution:
         return self.solve_columns([rhs], mass=mass, viscosity=viscosity)[0]
 
-    def solve_columns(self, columns: Sequence[cp.ndarray], *, mass: float, viscosity: float) -> list[_Solution]:
+    def solve_columns(self, columns: Sequence[cp.ndarray], *, mass: float, viscosity: float) -> list[DeviceSolution]:
         from ._stage_ops import response_checks
 
         if (not np.isfinite([mass, viscosity]).all() or min(mass, viscosity) < 0
@@ -216,13 +210,13 @@ class _Periodic(ABC):
                                          > 1e-13*(1+cp.max(cp.abs(rhs), axis=(1, 2, 3))))):
                 raise ValueError('Steady periodic Stokes requires zero-mean forcing')
             z, p = self._ops.response(rhs, self._damping, mass=mass, viscosity=viscosity, is_mhd=self._is_mhd)
-            residual, physical, valid = response_checks(self, z, p, rhs, mass, viscosity)
-            values = cp.stack((residual, physical, valid), axis=1).get()
+            checks = response_checks(self, z, p, rhs, mass, viscosity)
+            values = checks.rows(cp).get()
             result = []
             for field, pressure, (r, div, ok) in zip(z, p, values, strict=True):
                 if not ok:
                     raise RuntimeError(f'CUDA Fourier momentum/divergence check failed: {r:.3e}, {div:.3e}')
-                result.append(_Solution(field, pressure, float(r), float(div)))
+                result.append(DeviceSolution(field, pressure, float(r), float(div)))
             return result
 
     @abstractmethod
@@ -275,7 +269,7 @@ class CudaFourier(_Periodic):
 
 class _MHD(_Periodic):
     def solve_vector_columns(self, columns: Sequence[cp.ndarray], *, mass: float,
-                             viscosity: float) -> list[_Solution]:
+                             viscosity: float) -> list[DeviceSolution]:
         """Check unprojected Cartesian loads, retaining any longitudinal error."""
         if not np.isfinite([mass, viscosity]).all() or mass <= 0 or viscosity < 0:
             raise ValueError('Invalid shifted MHD coefficients')
@@ -295,7 +289,7 @@ class _MHD(_Periodic):
             if (not np.isfinite(metrics).all() or np.any(metrics[:, 0] > self.tolerance)
                     or np.any(metrics[:, 1] > self.tolerance*metrics[:, 2])):
                 raise RuntimeError('CUDA Fourier momentum/divergence check failed')
-            return [_Solution(u, q, float(r), float(d)) for u, q, (r, d, _) in zip(z, p, metrics, strict=True)]
+            return [DeviceSolution(u, q, float(r), float(d)) for u, q, (r, d, _) in zip(z, p, metrics, strict=True)]
 
 
     def _base_diagnostics(self, state: _Resident, div: tuple[float, ...], kinetic: float,
@@ -346,6 +340,7 @@ class CudaForcedFourierMHD(_MHD):
 
     def _diagnostic_values(self, state: _Resident, z: cp.ndarray, force: cp.ndarray | None,
                            div: tuple[float, ...]) -> dict[str, float]:
+        from ._reduction_kernels import FORCED_MOMENTS
         from ._reductions import forced_diagnostic_moments
 
         xp, ops = self._cp, self._ops
@@ -354,9 +349,7 @@ class CudaForcedFourierMHD(_MHD):
             z, force, ops.kx, ops.ky, ops.inverse_k2, self._small, self._large,
             self.space.nx, has_inverse=self.nu_minus != 0.,
         )
-        keys = ('kinetic', 'magnetic', 'power_u', 'power_B', 'potential_squared', 'power_Q',
-                'dissipation_E_small', 'dissipation_Q_small', 'dissipation_E_large', 'dissipation_Q_large',
-                'mean_u', 'mean_v', 'mean_Bx', 'mean_By')
+        keys = (*FORCED_MOMENTS, 'mean_u', 'mean_v', 'mean_Bx', 'mean_By')
         means = z[:, 0, 0, 0]
         values = xp.concatenate((moments, xp.stack((means.real, means.imag), axis=1).ravel())).get()
         host = dict(zip(keys, map(float, values), strict=True))

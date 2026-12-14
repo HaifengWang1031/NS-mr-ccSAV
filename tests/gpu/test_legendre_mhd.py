@@ -200,6 +200,36 @@ def test_two_column_graph_reloads_both_shifts_and_preserves_results(cuda):
     assert gpu.performance_metrics()['magnetic_factorizations'] == 4
 
 
+def test_shared_workspace_preserves_trials_across_streams_and_pool_release(cuda):
+    """Flux, response checks and stage checks all reuse the model's BLAS workspace."""
+    cp, create = cuda
+    cpu = LegendreMHD(Space(10, 1.3, .8), .02, .035)
+    gpu = create(cpu)
+    host = _coupled_state(cpu)
+    resident = gpu.upload_state(host)
+    scheme = SDIRK3MRSAV(gamma=2.)
+    streams = [cp.cuda.Stream(non_blocking=True) for _ in range(2)]
+    uploaded = cp.cuda.get_current_stream().record()
+    saved = []
+    for stream, dt in zip([*streams, streams[0]], (.001, .002, .0015), strict=True):
+        stream.wait_event(uploaded)
+        with stream:
+            # Start from the same state so successive replays have independent inputs.
+            trial = scheme.step(gpu, resident, dt)
+        saved.append((scheme.step(cpu, host, dt), trial))
+        cp.get_default_memory_pool().free_all_blocks()
+
+    for stream in streams:
+        stream.synchronize()
+    for expected, actual in saved:
+        _check_state(cpu, gpu, expected.state, actual.state)
+        np.testing.assert_allclose(actual.embedded_velocity.get(), expected.embedded_velocity,
+                                   atol=2.e-10, rtol=0.)
+        for a, b in zip(expected.stages, actual.stages, strict=True):
+            np.testing.assert_allclose(b.pressure.get(), a.pressure, atol=2.e-8, rtol=0.)
+    gpu.close()  # The fixture closes a second time.
+
+
 def test_replayed_pair_detects_a_highest_mode_magnetic_divergence_in_one_column(cuda):
     cp, create = cuda
     n = 8

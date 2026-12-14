@@ -1,16 +1,22 @@
 """Device operations used by the one shared SDIRK3-mr-ccSAV stage loop."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import cupy as cp
-import numpy as np
 
 from solver.core import Trial
-from solver.schemes.sdirk3_mrsav import _STAGE_TOLERANCE, _DeviceCorrection, _DeviceLoads, _DeviceResponses, _Term
+from solver.schemes.device_stage import (
+    STAGE_TOLERANCE,
+    DeviceCorrection,
+    DeviceLoads,
+    DeviceResponses,
+    StageForcing,
+    WeightedTerm,
+)
 
 from .._stage_arrays import combine, correct, dot
-from .._stage_summary import StageSummary, checked_stage_records
+from .._stage_summary import PendingStage, StageSummary, download_stage_records
 
 if TYPE_CHECKING:
     from .model import CudaMAC, _DeviceState
@@ -18,29 +24,20 @@ if TYPE_CHECKING:
 _STOKES_TOLERANCE = 1e-9
 
 
-class _PendingStage(NamedTuple):
-    pressure: cp.ndarray
-    metrics: cp.ndarray
-    divergence: cp.ndarray
-
-
 class StageOps:
     def __init__(self, model: CudaMAC, initial: _DeviceState) -> None:
         self._model = model
         self.scalar = initial.scalar
         self.context = model._device
+        self.forcing = StageForcing(model._force)
 
     def nonlinear(self, velocity: cp.ndarray) -> tuple[cp.ndarray, float]:
         return self._model._stencils.nonlinear(velocity), 0.
 
-    def force_term(self, weights: np.ndarray, dt: float) -> _Term:
-        # The load is constant, so the same RK combination needs just one field read.
-        return float(dt*sum(weights)), self._model._force
-
-    def combine_into(self, out: cp.ndarray, *terms: _Term) -> None:
+    def combine_into(self, out: cp.ndarray, *terms: WeightedTerm) -> None:
         combine(*terms, out=out)
 
-    def pack_loads(self, rhs: tuple[_Term, ...], convection: list[_Term]) -> cp.ndarray:
+    def pack_loads(self, rhs: tuple[WeightedTerm, ...], convection: list[WeightedTerm]) -> cp.ndarray:
         model = self._model
         loads = cp.empty((2, model.grid.size), dtype=cp.float64)
         f, adv = loads
@@ -48,29 +45,29 @@ class StageOps:
         combine(*rhs, out=f)
         return loads
 
-    def solve_stage(self, loads: cp.ndarray, *, shift: float) -> _DeviceResponses:
+    def solve_stage(self, loads: cp.ndarray, *, shift: float) -> DeviceResponses:
         model = self._model
         f, adv = loads
         velocity, pressure, _ = model._stokes.solve(loads, mass=1., viscosity=shift)
         _, checks = model._stencils.equation_checks(
             velocity, pressure, loads, mass=1., viscosity=shift, keep_linear=False,
         )
-        return _DeviceResponses(_DeviceLoads(f, adv, checks), velocity[0], velocity[1], pressure[0], pressure[1])
+        return DeviceResponses(DeviceLoads(f, adv, checks), velocity[0], velocity[1], pressure[0], pressure[1])
 
     def work(self, load: cp.ndarray, velocity: cp.ndarray, lifting: float = 0.) -> cp.ndarray:
         return self._model.grid.area*dot(load, velocity)
 
     def correct(self, predictor: cp.ndarray, dt: float, d: float, rhs: cp.ndarray,
-                solved: _DeviceResponses, lifting: float) -> _DeviceCorrection:
+                solved: DeviceResponses, lifting: float) -> DeviceCorrection:
         adv = solved.loads.convection
         alpha = self.work(adv, solved.v)
         beta = self.work(adv, solved.w)
         scale = cp.sqrt(self.work(adv, adv)*self.work(solved.w, solved.w))
         return correct(predictor, dt, d, rhs, alpha, beta, scale)
 
-    def check(self, velocity: cp.ndarray, pressure: cp.ndarray, loads: _DeviceLoads,
-              predictor: cp.ndarray, correction: _DeviceCorrection, scalar_residual: cp.ndarray, *,
-              shift: float, dt: float, response: cp.ndarray) -> tuple[cp.ndarray, _PendingStage]:
+    def check(self, velocity: cp.ndarray, pressure: cp.ndarray, loads: DeviceLoads,
+              predictor: cp.ndarray, correction: DeviceCorrection, scalar_residual: cp.ndarray, *,
+              shift: float, dt: float, response: cp.ndarray) -> tuple[cp.ndarray, PendingStage]:
         linear, physical = self._model._stencils.equation_checks(
             velocity[None, :], pressure[None, :, :], loads.rhs[None, :],
             mass=1., viscosity=shift, pressure_scale=dt,
@@ -80,8 +77,8 @@ class StageOps:
         res, div, vmax, finite = physical
         lin_res, lin_div, lin_vmax, lin_finite = loads.checks
         stage_ok = ((finite != 0.) & correction.valid & cp.isfinite(scalar_residual)
-                    & (scalar_residual <= _STAGE_TOLERANCE) & (res <= _STAGE_TOLERANCE)
-                    & (div <= _STAGE_TOLERANCE*(1.+vmax)))
+                    & (scalar_residual <= STAGE_TOLERANCE) & (res <= STAGE_TOLERANCE)
+                    & (div <= STAGE_TOLERANCE*(1.+vmax)))
         lin_ok = ((lin_finite != 0.) & (lin_res <= _STOKES_TOLERANCE)
                   & (lin_div <= _STOKES_TOLERANCE*(1.+lin_vmax)))
         summary = StageSummary(
@@ -89,14 +86,12 @@ class StageOps:
             residual=res, divergence=div, scalar_residual=scalar_residual,
             stage_ok=stage_ok, solve_ok=lin_ok, solve_residual=lin_res, solve_constraint=lin_div,
         )
-        return linear[0], _PendingStage(pressure, summary.pack(), div)
+        return linear[0], PendingStage(pressure, summary.pack(), div)
 
     def finish(self, t: float, velocity: cp.ndarray, r: cp.ndarray, embedded: cp.ndarray,
-               linear: cp.ndarray, stages: list[_PendingStage]) -> Trial:
+               linear: cp.ndarray, stages: list[PendingStage]) -> Trial:
         # No field download here, including on a trial that the controller rejects.
-        rows = cp.stack([stage.metrics for stage in stages]).get()
-        records = checked_stage_records(rows, (stage.pressure for stage in stages),
-                                        backend='CUDA', constraint='divergence')
+        records = download_stage_records(stages, backend='CUDA', constraint='divergence')
         model = self._model
         values = model._stencils.diagnostics(velocity, r, linear, stages[-1].divergence, model._force)
         state = model._resident_state(t, velocity, records[-1].r, r, values)

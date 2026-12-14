@@ -8,16 +8,19 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from solver.column_checks import ColumnChecks
 from solver.spectral._mhd_fields import Axis, magnetic_divergence, project_fluxes, reconstruct
 from solver.spectral.assembly import Array, Space
 from solver.spectral.mhd import LegendreMHDState
 from solver.spectral.solenoidal import _finite, _size
 
-from .model import _DeviceState, _Solution
+from .._state import DeviceSolution, LegendreState
+from ._layout import MHDPair, StageFields
 
 if TYPE_CHECKING:
     import cupy as cp
-    from ._mhd_stage import StageOps
+
+    from solver.schemes.device_stage import DeviceStage
 
 
 class CudaLegendreMHD:
@@ -35,9 +38,10 @@ class CudaLegendreMHD:
             raise ValueError('Expected a nonnegative CUDA device index')
         try:
             import cupy as cp
+
+            from ._field_graphs import FieldGraphs
             from ._magnetic import MagneticSolver
             from ._solenoidal import CurlStokes
-            from ._woodbury_cuda import FluxExecution
         except (ImportError, OSError) as exc:
             raise RuntimeError('CudaLegendreMHD requires the gpu-fem extra') from exc
 
@@ -62,11 +66,10 @@ class CudaLegendreMHD:
                            else cp.zeros(3*n*n, dtype=cp.float64))
             self._magnetic = MagneticSolver(n, space.lx, space.ly)
             self._stokes = CurlStokes(space, tolerance, linear_solver)
-            self._flux = FluxExecution(3*n*n)
-            # Two response rows, each with three Stokes checks and one magnetic residual.
-            self._pair_checks = FluxExecution(2*(3*self.modes+4))
-            # Three packed MHD fields, pressure, shift, dt and response coefficient.
-            self._stage_checks = FluxExecution(9*self.modes+(n+2)**2+3)
+            self._graphs = FieldGraphs(
+                3*self.modes, pair_size=MHDPair.size(3*self.modes),
+                stage_size=StageFields.size(3*self.modes, (n+2)**2),
+            )
 
     def _field(self, z: Array | cp.ndarray) -> cp.ndarray:
         cp = self._cp
@@ -80,23 +83,23 @@ class CudaLegendreMHD:
             raise ValueError('Expected finite real coefficients')
         return cp.asarray(z, dtype=cp.float64, order='C', blocking=True)
 
-    def upload_state(self, state: LegendreMHDState) -> _DeviceState:
+    def upload_state(self, state: LegendreMHDState) -> LegendreState:
         tables = state.u, state.v, state.a
         if any(f.shape != (self.space.size, self.space.size) for f in tables):
             raise ValueError('Incompatible CPU coefficient tables')
         return self.state(state.t, np.stack(tables).ravel(), state.r)
 
-    def download_state(self, state: _DeviceState) -> LegendreMHDState:
+    def download_state(self, state: LegendreState) -> LegendreMHDState:
         with self._device:
             u, v, a = self.vector(state).get().reshape(3, self.space.size, self.space.size)
         return LegendreMHDState(state.t, u, v, a, state.r)
 
-    def vector(self, state: _DeviceState) -> cp.ndarray:
-        if not isinstance(state, _DeviceState) or state.owner is not self._owner:
+    def vector(self, state: LegendreState) -> cp.ndarray:
+        if not isinstance(state, LegendreState) or state.owner is not self._owner:
             raise ValueError('Expected a state owned by this CUDA MHD model')
         return state.velocity
 
-    def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> _DeviceState:
+    def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> LegendreState:
         if not _finite(t) or not _finite(r):
             raise ValueError('Expected finite time and auxiliary scalar')
         cp = self._cp
@@ -106,9 +109,9 @@ class CudaLegendreMHD:
             bound = self.tolerance*(1.+cp.abs(z).max())
             if not bool(cp.isfinite(z).all() & (modal.max() <= bound) & (physical.max() <= bound)):
                 raise ValueError('Nonfinite or non-solenoidal CUDA MHD state')
-            return _DeviceState(t, float(r), z, cp.asarray(r, dtype=cp.float64), self._owner)
+            return LegendreState(t, float(r), z, cp.asarray(r, dtype=cp.float64), self._owner)
 
-    def _sdirk3_mrsav_device(self, state: _DeviceState) -> StageOps:
+    def _sdirk3_mrsav_device(self, state: LegendreState) -> DeviceStage:
         from ._mhd_stage import StageOps
 
         self.vector(state)
@@ -150,7 +153,7 @@ class CudaLegendreMHD:
 
     def _contract(self, x: cp.ndarray, field: cp.ndarray, y: cp.ndarray) -> cp.ndarray:
         """Graph-safe evaluation of x.T @ field @ y with the private BLAS handle."""
-        matmul = self._flux.matmul
+        matmul = self._graphs.matmul
         return matmul(matmul(x.T, field), y)
 
     def _fluxes(self, velocity: cp.ndarray, gu: cp.ndarray | float = 0.,
@@ -160,7 +163,7 @@ class CudaLegendreMHD:
 
         # Evaluate the common y contraction for all three tables in a single GEMM.
         n = self.space.size
-        matmul = self._flux.matmul
+        matmul = self._graphs.matmul
         u, v, a = matmul(velocity.reshape(3*n, n), self.Y.val.T).reshape(3, n, -1)
         bx = matmul(matmul(self.X.val, velocity[self.cut:].reshape(n, n)), self.Y.grad.T)
         return weighted_fluxes(matmul(self.X.val, u), matmul(self.X.val, v), bx, matmul(self.X.grad, a),
@@ -170,7 +173,7 @@ class CudaLegendreMHD:
         return self.nonlinear_with_lifting(velocity)[0]
 
     def nonlinear_with_lifting(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
-        return self._flux.run(self._assemble_flux, velocity)
+        return self._graphs.flux(self._assemble_flux, velocity)
 
     def _assemble_flux(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
         return project_fluxes(self.X, self.Y, *self._fluxes(velocity), contract=self._contract), 0.
@@ -209,43 +212,45 @@ class CudaLegendreMHD:
         a, errors = self._magnetic.solve_checked(loads[:, self.cut:], mass, viscosity*self.eta/self.nu)
         z = cp.concatenate((uv, a), axis=1)
         if len(z) == 2:
-            packed = cp.concatenate((z, checks, errors[:, None]), axis=1)
-            metrics = self._pair_checks.run_packed(self._check_pair, packed.ravel()).reshape(2, 4)
+            pair = MHDPair(z, checks, errors)
+            metrics = self._graphs.run('pair', self._check_pair, pair.pack(cp)).reshape(2, -1)
         else:
             metrics = self._check_responses(z, checks, errors)
         return z, p, metrics
 
     def _check_pair(self, packed: cp.ndarray) -> cp.ndarray:
-        rows = packed.reshape(2, -1)
-        return self._check_responses(rows[:, :-4], rows[:, -4:-1], rows[:, -1],
-                                     matmul=self._pair_checks.matmul).ravel()
+        pair = MHDPair.unpack(packed, 3*self.modes)
+        return self._check_responses(*pair, matmul=self._graphs.matmul).ravel()
 
     def _check_responses(self, z: cp.ndarray, checks: cp.ndarray, errors: cp.ndarray, *,
                          matmul: Callable[[cp.ndarray, cp.ndarray], cp.ndarray] = product) -> cp.ndarray:
         cp = self._cp
         modal, physical = self._divergences(z, matmul=matmul)
-        residual = cp.maximum(checks[:, 0], errors)
+        stokes = ColumnChecks.from_rows(checks)
+        residual = cp.maximum(stokes.residual, errors)
         divergence = physical.max(axis=1)
         constraint = cp.maximum(modal.max(axis=1), divergence)
-        valid = ((checks[:, 2] != 0) & cp.isfinite(z).all(axis=1) & (residual <= self.tolerance)
+        valid = ((stokes.valid != 0) & cp.isfinite(z).all(axis=1) & (residual <= self.tolerance)
                  & (constraint <= self.tolerance*(1+cp.abs(z).max(axis=1))))
-        return cp.stack((residual, constraint, valid, divergence), axis=1)
+        return ColumnChecks(residual, constraint, valid, divergence).rows(cp)
 
-    def solve_columns(self, columns: Sequence[cp.ndarray], *, mass: float, viscosity: float) -> list[_Solution]:
+    def solve_columns(self, columns: Sequence[cp.ndarray], *, mass: float, viscosity: float) -> list[DeviceSolution]:
         if not columns:
             return []
         with self._device:
             loads = self._cp.stack([self._field(col) for col in columns])
             z, p, checks = self._responses(loads, mass, viscosity)
             metrics = checks.get()
-            if not np.all(metrics[:, 2]):
+            batch = ColumnChecks.from_rows(metrics)
+            if not batch.valid.all():
                 raise RuntimeError(f'CUDA MHD response failed: {metrics}')
-            return [_Solution(z[i], p[i], float(row[0]), float(row[3])) for i, row in enumerate(metrics)]
+            return [DeviceSolution(z[i], p[i], float(batch.residual[i]), float(batch.divergence[i]))
+                    for i in range(len(z))]
 
-    def solve(self, rhs: cp.ndarray, *, mass: float, viscosity: float) -> _Solution:
+    def solve(self, rhs: cp.ndarray, *, mass: float, viscosity: float) -> DeviceSolution:
         return self.solve_columns([rhs], mass=mass, viscosity=viscosity)[0]
 
-    def diagnostics(self, state: _DeviceState) -> dict[str, float]:
+    def diagnostics(self, state: LegendreState) -> dict[str, float]:
         cp, w = self._cp, self.weight
         with self._device:
             z = self.vector(state)
@@ -264,9 +269,7 @@ class CudaLegendreMHD:
 
     def close(self) -> None:
         with self._device:
-            self._flux.close()
-            self._pair_checks.close()
-            self._stage_checks.close()
+            self._graphs.close()
             self._stokes.reduced.close()
             self._magnetic.clear()
         self._closed = True

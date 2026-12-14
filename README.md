@@ -187,6 +187,7 @@ PY
 | 要做的事 | 从这里开始 |
 | --- | --- |
 | 跟读一次三阶 SAV 试步 | [架构导航](docs/architecture.md#跟读一次三阶-sav-试步) · [CPU 求解器](solver/) · [CUDA 后端](solver_gpu/) |
+| 追踪一次拒步或 GPU 残差报错 | [提交与回调顺序](docs/architecture-stepping.md#试步拒步与提交) · [设备阶段与工作区](docs/architecture-cuda.md) |
 | 保存结果与续算 | [运行记录与来源](run_support/README.md) · [MAC 检查点](run_support/README.md#mac-自然节点续算) |
 | 对照不同算法 | [Legendre 基准与离线报告](tools/README.md#solenoidal-benchmark) · [有限元 CPU/GPU 对照](tools/README.md#cuda-fem) |
 | 分析已有 MAC 场 | [快照与涡量图](postprocess/README.md) · [公共工具](tools/README.md) |

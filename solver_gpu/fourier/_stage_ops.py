@@ -2,26 +2,26 @@
 from __future__ import annotations
 
 from functools import cache
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
 
+from solver.column_checks import ColumnChecks
 from solver.core import Trial
-from solver.schemes.sdirk3 import C, DHAT
-from solver.schemes.sdirk3_mrsav import (
-    _STAGE_TOLERANCE,
-    _DeviceCorrection,
-    _DeviceLoads,
-    _DeviceResponses,
-    _Term,
+from solver.schemes.device_stage import (
+    STAGE_TOLERANCE,
+    DeviceCorrection,
+    DeviceLoads,
+    DeviceResponses,
+    StageForcing,
+    WeightedTerm,
 )
 
 from .._stage_arrays import correct
-from .._stage_summary import StageSummary, checked_stage_records
+from .._stage_summary import PendingStage, StageSummary, checked_stage_records
 from ._nonlinear import _tiled_mhd
-from ._reductions import (mhd_divergence, ns_stage_metrics, mhd_stage_metrics,
-                          response_metrics, sav_pairings)
+from ._reductions import mhd_divergence, mhd_stage_metrics, ns_stage_metrics, response_metrics, sav_pairings
 from ._stage_band import merge
 
 if TYPE_CHECKING:
@@ -45,7 +45,7 @@ def _combiner(n: int) -> cp.ElementwiseKernel:
                                 f'fourier_combine_{n}', options=('--fmad=false',))
 
 
-def combine(*terms: _Term, out: cp.ndarray | None = None) -> cp.ndarray:
+def combine(*terms: WeightedTerm, out: cp.ndarray | None = None) -> cp.ndarray:
     args = tuple(x for pair in terms for x in pair)
     kernel = _combiner(len(terms))
     return kernel(*args) if out is None else kernel(*args, out)
@@ -53,7 +53,7 @@ def combine(*terms: _Term, out: cp.ndarray | None = None) -> cp.ndarray:
 
 def response_checks(model: _Periodic, z: cp.ndarray, p: cp.ndarray, rhs: cp.ndarray,
                     mass: float, viscosity: float, *,
-                    certify_scale: bool = False) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+                    certify_scale: bool = False) -> ColumnChecks:
     """Per-RHS full shifted equation and complete physical divergence checks."""
     ops = model._ops
     defect, load_max, vmax = response_metrics(
@@ -75,21 +75,15 @@ def response_checks(model: _Periodic, z: cp.ndarray, p: cp.ndarray, rhs: cp.ndar
             vmax = cp.max(ops.physical_max(ops.expand(z), overwrite=True), axis=1)
     valid = (cp.isfinite(residual) & cp.isfinite(physical) & cp.isfinite(vmax)
              & (residual <= model.tolerance) & (physical <= model.tolerance*(1+vmax)))
-    return residual, physical, valid
-
-
-class _Pending(NamedTuple):
-    pressure: cp.ndarray
-    metrics: cp.ndarray
-    div: cp.ndarray
+    return ColumnChecks(residual, physical, valid)
 
 
 class StageOps:
     def __init__(self, model: _Periodic, state: _Resident) -> None:
         self._model = model
         self.context, self.scalar = model._device, state.scalar
-        self._t = state.t
-        self._forces: list[cp.ndarray] = []
+        self.forcing = (StageForcing(model._constant) if model._force_at is None else
+                        StageForcing(sample=lambda t, retain: model._force(t, retain=retain)))
         self._zero_force = model._constant is None and model._force_at is None
         ny, nx = model.space.shape
         self._band = (2*((ny-1)//3)+1, (nx-1)//3+1) if _large_mhd(model) else None
@@ -99,16 +93,7 @@ class StageOps:
             return _tiled_mhd(self._model._ops, velocity, compact=True), 0.
         return self._model._nonlinear(velocity), 0.
 
-    def force_term(self, weights: np.ndarray, dt: float) -> _Term:
-        model = self._model
-        if model._force_at is None:
-            return (0., None) if self._zero_force else (float(dt*sum(weights)), model._constant)
-        load = model._force(self._t+float(C[len(self._forces)])*dt, retain=len(weights) < len(DHAT))
-        assert load is not None
-        self._forces.append(load)
-        return dt, combine(*zip(weights, self._forces, strict=True))
-
-    def pack_loads(self, rhs: tuple[_Term, ...], convection: list[_Term]) -> cp.ndarray:
+    def pack_loads(self, rhs: tuple[WeightedTerm, ...], convection: list[WeightedTerm]) -> cp.ndarray:
         m = self._model
         previous, force, *diffusion = rhs
         if not m._is_mhd:
@@ -134,13 +119,13 @@ class StageOps:
             merge(loads[1], (), convection)
         return loads
 
-    def solve_stage(self, loads: cp.ndarray, *, shift: float) -> _DeviceResponses:
+    def solve_stage(self, loads: cp.ndarray, *, shift: float) -> DeviceResponses:
         m = self._model
         z, p = m._ops.response(loads, m._damping, mass=1., viscosity=shift, is_mhd=m._is_mhd)
         checks = response_checks(m, z, p, loads, 1., shift, certify_scale=True)
-        return _DeviceResponses(_DeviceLoads(loads[0], loads[1], checks), z[0], z[1], p[0], p[1])
+        return DeviceResponses(DeviceLoads(loads[0], loads[1], checks), z[0], z[1], p[0], p[1])
 
-    def combine_into(self, out: cp.ndarray, *terms: _Term) -> None:
+    def combine_into(self, out: cp.ndarray, *terms: WeightedTerm) -> None:
         combine(*terms, out=out)
 
     def work(self, load: cp.ndarray, velocity: cp.ndarray, lifting: float) -> cp.ndarray:
@@ -148,7 +133,7 @@ class StageOps:
         return ops.inner(load if self._model._is_mhd else ops.encode(load), velocity)
 
     def correct(self, predictor: cp.ndarray, dt: float, d: float, rhs: cp.ndarray,
-                solved: _DeviceResponses, lifting: float) -> _DeviceCorrection:
+                solved: DeviceResponses, lifting: float) -> DeviceCorrection:
         space = self._model.space
         ops = self._model._ops
         alpha, beta, load_squared, response_squared = sav_pairings(
@@ -157,9 +142,9 @@ class StageOps:
         )
         return correct(predictor, dt, d, rhs, alpha, beta, cp.sqrt(load_squared*response_squared))
 
-    def check(self, velocity: cp.ndarray, pressure: cp.ndarray, loads: _DeviceLoads,
-              predictor: cp.ndarray, correction: _DeviceCorrection, scalar_residual: cp.ndarray, *,
-              shift: float, dt: float, response: cp.ndarray) -> tuple[cp.ndarray, _Pending]:
+    def check(self, velocity: cp.ndarray, pressure: cp.ndarray, loads: DeviceLoads,
+              predictor: cp.ndarray, correction: DeviceCorrection, scalar_residual: cp.ndarray, *,
+              shift: float, dt: float, response: cp.ndarray) -> tuple[cp.ndarray, PendingStage]:
         m = self._model
         ops = m._ops
         if self._band is not None:
@@ -180,23 +165,24 @@ class StageOps:
                 velocity, pressure, loads.rhs, con, m._damping, ops.kx, ops.ky, shift, dt, response,
             )
         ok = (correction.valid & cp.isfinite(mom) & cp.isfinite(div) & cp.isfinite(cont)
-              & cp.isfinite(scalar_residual) & (mom <= _STAGE_TOLERANCE)
-              & (scalar_residual <= _STAGE_TOLERANCE) & (cont <= _STAGE_TOLERANCE*(1+vmax)))
+              & cp.isfinite(scalar_residual) & (mom <= STAGE_TOLERANCE)
+              & (scalar_residual <= STAGE_TOLERANCE) & (cont <= STAGE_TOLERANCE*(1+vmax)))
         if m._is_mhd:
             ok &= div <= m.tolerance*(1+vmax)
-        res, resp_div, resp_ok = loads.checks
+        checks = loads.checks.worst()
         summary = StageSummary(
             predictor=predictor, first=correction.first, r=correction.r, factor=correction.factor,
             residual=mom, divergence=div, continuity=cont, scalar_residual=scalar_residual,
-            stage_ok=ok, solve_ok=cp.all(resp_ok), solve_residual=cp.max(res), solve_constraint=cp.max(resp_div),
+            stage_ok=ok, solve_ok=checks.valid,
+            solve_residual=checks.residual, solve_constraint=checks.constraint,
         )
-        return linear, _Pending(pressure, summary.pack(), physical)
+        return linear, PendingStage(pressure, summary.pack(), physical)
 
     def finish(self, t: float, velocity: cp.ndarray, r: cp.ndarray, embedded: cp.ndarray,
-               linear: cp.ndarray, stages: list[_Pending]) -> Trial:
+               linear: cp.ndarray, stages: list[PendingStage]) -> Trial:
         # A single scalar transfer covers the stages, without materializing pressure.
         width = stages[-1].metrics.size
-        rows = cp.stack([cp.concatenate((stage.metrics, stage.div)) for stage in stages]).get()
+        rows = cp.stack([cp.concatenate((stage.metrics, stage.divergence)) for stage in stages]).get()
         records = checked_stage_records(rows[:, :width], (stage.pressure for stage in stages),
                                         backend='CUDA Fourier', equation='momentum', constraint='divergence')
         divergences = tuple(map(float, rows[-1, width:]))

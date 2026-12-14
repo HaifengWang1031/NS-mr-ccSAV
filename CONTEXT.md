@@ -1,5 +1,10 @@
 ## 当前能力索引（2026-11-04 文档核对）
 
+2026-12-15 [架构导航](docs/architecture.md) 按职责整理。
+[时间推进](docs/architecture-stepping.md) 说明试步、拒步和接受节点的提交顺序。
+[CUDA 阶段](docs/architecture-cuda.md) 说明设备数据、成对响应与计算图的工作区归属。
+保留原有时间格式、误差准则和续算格式，实测范围见[重构验证](docs/validation.md#solver-structure)。
+
 2026-12-14 [强无散对流优化](docs/validation.md#spectral-flux)。双周期 NS 用两次标量逆变换和
 三次正变换求完整动量载荷。矩形无散 NS 预计算固定顶盖自对流，双强无散 MHD 用无迹应力、
 感应通量和磁牵引功。CUDA 复用固定形状的通量图，大规模静壁 NS 保留奇偶反射路径。

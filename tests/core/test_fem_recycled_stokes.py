@@ -10,6 +10,37 @@ from solver.fem import FEMModel, Space
 import solver.fem.stokes as stokes_module
 
 
+@pytest.mark.parametrize(('failure', 'refinements'), [('exception', 0), ('stagnation', 2)])
+def test_multigrid_failure_falls_back_to_the_original_mixed_system(monkeypatch, failure, refinements):
+    """Exercise the fallback policy even on a checkout without PETSc."""
+    from solver.fem import multigrid
+
+    class FailedIteration:
+        def solve(self, matrix, rhs, **kwargs):
+            if failure == 'exception':
+                raise RuntimeError('iteration failed')
+            return np.zeros_like(rhs)
+
+        def metrics(self):
+            return {}
+
+    monkeypatch.setattr(multigrid, 'PETScStokes', lambda *args, **kwargs: FailedIteration())
+    model = FEMModel(Space(4, 3), .1, stokes_backend='petsc')
+    velocity = .01*np.sin(np.arange(len(model.free_dofs)))
+    pressure = model.pressure_basis.doflocs[0] - .5
+    load = model.mass @ velocity + .003*(model.linear_stiffness @ velocity) - model.divergence.T @ pressure
+    continuity = np.column_stack((np.zeros(model.divergence.shape[0]), model.divergence @ velocity))
+    zero, nonzero = model.stokes.solve_load_columns(
+        [np.zeros_like(load), load], mass=1., viscosity=.003, divergence_rhs=continuity,
+    )
+    np.testing.assert_array_equal(zero.velocity, 0.)
+    np.testing.assert_allclose(nonzero.velocity, velocity, atol=1e-10, rtol=0.)
+    np.testing.assert_allclose(nonzero.pressure, pressure, atol=1e-10, rtol=0.)
+    stats = model.stokes.metrics()
+    assert stats['petsc_refinements'] == refinements and stats['petsc_checked_solves'] == 0
+    assert stats['petsc_fallbacks'] == stats['fallbacks'] == stats['factorizations'] == 1
+
+
 def test_native_local_thread_limit_restores_callers_setting_on_success_and_error():
     pytest.importorskip('pypardiso')
     from pypardiso import PyPardisoSolver

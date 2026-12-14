@@ -7,6 +7,7 @@ import cupy as cp
 import numpy as np
 from cupy.cuda import cublas
 
+from solver.schemes.device_stage import DeviceCorrection, WeightedTerm
 from solver.schemes.scalar_correction import (
     _correction_count,
     _coupling,
@@ -14,7 +15,6 @@ from solver.schemes.scalar_correction import (
     _frozen_terms,
     _negative_response_limit,
 )
-from solver.schemes.sdirk3_mrsav import _DeviceCorrection, _Term
 
 
 def dot(left: cp.ndarray, right: cp.ndarray) -> cp.ndarray:
@@ -45,14 +45,14 @@ def _combiner(count: int) -> cp.ElementwiseKernel:
                                 f'cuda_stage_combine_{count}', options=('--fmad=false',))
 
 
-def combine(*terms: _Term, out: cp.ndarray | None = None) -> cp.ndarray:
+def combine(*terms: WeightedTerm, out: cp.ndarray | None = None) -> cp.ndarray:
     args = tuple(value for term in terms for value in term)
     kernel = _combiner(len(terms))
     return kernel(*args) if out is None else kernel(*args, out)
 
 
 def correct(predictor: cp.ndarray, dt: float, d: float, rhs: cp.ndarray,
-            alpha: cp.ndarray, beta: cp.ndarray, scale: cp.ndarray) -> _DeviceCorrection:
+            alpha: cp.ndarray, beta: cp.ndarray, scale: cp.ndarray) -> DeviceCorrection:
     valid = (np.isfinite(d) and d > 0) & cp.isfinite(predictor) & cp.isfinite(rhs)
     valid = valid & cp.isfinite(alpha) & cp.isfinite(beta) & (
         (beta >= 0.) | (beta >= _negative_response_limit(scale))
@@ -66,4 +66,4 @@ def correct(predictor: cp.ndarray, dt: float, d: float, rhs: cp.ndarray,
         valid = valid & cp.isfinite(denominator) & (denominator > 0.) & cp.isfinite(z)
         values.append(z)
     coupling = _coupling(factor, z)
-    return _DeviceCorrection(values[0], z, factor, coupling, valid & cp.isfinite(coupling))
+    return DeviceCorrection(values[0], z, factor, coupling, valid & cp.isfinite(coupling))

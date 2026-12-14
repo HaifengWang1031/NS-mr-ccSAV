@@ -1,21 +1,25 @@
 """Weak MHD loads for one resident SDIRK3-mr-ccSAV trial."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import cupy as cp
-import numpy as np
 
+from solver.column_checks import ColumnChecks
 from solver.core import Trial
-from solver.schemes.sdirk3 import C
-from solver.schemes.sdirk3_mrsav import (
-    _STAGE_TOLERANCE, _DeviceCorrection, _DeviceLoads, _DeviceResponses, _Term,
+from solver.schemes.device_stage import (
+    STAGE_TOLERANCE,
+    DeviceCorrection,
+    DeviceLoads,
+    DeviceResponses,
+    StageForcing,
+    WeightedTerm,
 )
 
 from .._stage_arrays import combine, correct, dot
-from .._stage_summary import StageSummary, checked_stage_records
-from ._stage_ops import StageFields
-from .model import _DeviceState
+from .._stage_summary import PendingStage, StageSummary, download_stage_records
+from .._state import LegendreState
+from ._layout import StageFields
 
 if TYPE_CHECKING:
     from .mhd import CudaLegendreMHD
@@ -40,42 +44,29 @@ lid_volume_work = cp.ElementwiseKernel(
 )
 
 
-class _PendingStage(NamedTuple):
-    pressure: cp.ndarray
-    metrics: cp.ndarray
-
-
 class StageOps:
-    def __init__(self, model: CudaLegendreMHD, state: _DeviceState) -> None:
+    def __init__(self, model: CudaLegendreMHD, state: LegendreState) -> None:
         self.model = model
         self.context = model._device
         self.scalar = state.scalar
-        self._time = state.t
-        self._forces: list[cp.ndarray] = []
+        self.forcing = (StageForcing(model._force) if model._force_at is None else
+                        StageForcing(sample=lambda t, _: model._force_load(t)))
 
     def nonlinear(self, velocity: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray | float]:
         return self.model.nonlinear_with_lifting(velocity)
 
-    def force_term(self, weights: np.ndarray, dt: float) -> _Term:
-        model = self.model
-        if model._force_at is None:
-            return float(dt*sum(weights)), model._force
-        time = self._time + float(C[len(self._forces)])*dt
-        self._forces.append(model._force_load(time))
-        return dt, combine(*zip(weights, self._forces, strict=True))
-
-    def pack_loads(self, rhs: tuple[_Term, ...], convection: list[_Term]) -> cp.ndarray:
+    def pack_loads(self, rhs: tuple[WeightedTerm, ...], convection: list[WeightedTerm]) -> cp.ndarray:
         loads = cp.empty((2, 3*self.model.modes), dtype=cp.float64)
         weight, velocity = rhs[0]
         combine((weight, self.model.mass(velocity)), *rhs[1:], out=loads[0])
         combine(*convection, out=loads[1])
         return loads
 
-    def solve_stage(self, loads: cp.ndarray, *, shift: float) -> _DeviceResponses:
+    def solve_stage(self, loads: cp.ndarray, *, shift: float) -> DeviceResponses:
         z, p, checks = self.model._responses(loads, 1., shift)
-        return _DeviceResponses(_DeviceLoads(loads[0], loads[1], checks), z[0], z[1], p[0], p[1])
+        return DeviceResponses(DeviceLoads(loads[0], loads[1], checks), z[0], z[1], p[0], p[1])
 
-    def combine_into(self, out: cp.ndarray, *terms: _Term) -> None:
+    def combine_into(self, out: cp.ndarray, *terms: WeightedTerm) -> None:
         combine(*terms, out=out)
 
     def work(self, load: cp.ndarray, velocity: cp.ndarray, lifting: cp.ndarray | float) -> cp.ndarray:
@@ -83,30 +74,32 @@ class StageOps:
         return paired if isinstance(lifting, float) and lifting == 0. else paired + lifting
 
     def correct(self, predictor: cp.ndarray, dt: float, d: float, rhs: cp.ndarray,
-                solved: _DeviceResponses, lifting: cp.ndarray | float) -> _DeviceCorrection:
+                solved: DeviceResponses, lifting: cp.ndarray | float) -> DeviceCorrection:
         load = solved.loads.convection
         scale = cp.sqrt(dot(load, load)*dot(solved.w, solved.w))
         return correct(predictor, dt, d, rhs, self.work(load, solved.v, lifting), dot(load, solved.w), scale)
 
-    def check(self, velocity: cp.ndarray, pressure: cp.ndarray, loads: _DeviceLoads,
-              predictor: cp.ndarray, correction: _DeviceCorrection, scalar_residual: cp.ndarray, *,
-              shift: float, dt: float, response: cp.ndarray) -> tuple[cp.ndarray, _PendingStage]:
+    def check(self, velocity: cp.ndarray, pressure: cp.ndarray, loads: DeviceLoads,
+              predictor: cp.ndarray, correction: DeviceCorrection, scalar_residual: cp.ndarray, *,
+              shift: float, dt: float, response: cp.ndarray) -> tuple[cp.ndarray, PendingStage]:
         fields = StageFields(velocity, loads.rhs, loads.convection, pressure, shift, dt, response)
-        result = self.model._stage_checks.run_packed(self._check_fields, fields.pack())
-        residual, cont, div, fields_ok = result[-4:]
-        valid = correction.valid & (fields_ok != 0) & (scalar_residual <= _STAGE_TOLERANCE)
+        result = self.model._graphs.run('stage', self._check_fields, fields.pack(cp))
+        linear = result[:velocity.size]
+        residual, cont, div, fields_ok = result[velocity.size:]
+        valid = correction.valid & (fields_ok != 0) & (scalar_residual <= STAGE_TOLERANCE)
+        checks = ColumnChecks.from_rows(loads.checks).worst()
         summary = StageSummary(
             predictor=predictor, first=correction.first, r=correction.r, factor=correction.factor,
             residual=residual, divergence=div, continuity=cont, scalar_residual=scalar_residual,
-            stage_ok=valid, solve_ok=cp.all(loads.checks[:, 2]),
-            solve_residual=loads.checks[:, 0].max(), solve_constraint=loads.checks[:, 1].max(),
+            stage_ok=valid, solve_ok=checks.valid,
+            solve_residual=checks.residual, solve_constraint=checks.constraint,
         )
-        return result[:-4], _PendingStage(pressure, summary.pack())
+        return linear, PendingStage(pressure, summary.pack())
 
     def _check_fields(self, packed: cp.ndarray) -> cp.ndarray:
         """Return the stiffness action and diagnostics of the full coupled stage."""
         model = self.model
-        matmul = model._stage_checks.matmul
+        matmul = model._graphs.matmul
         velocity, rhs, convection, pressure, shift, dt, response = StageFields.unpack(packed, 3*model.modes)
         linear = model.apply_K(velocity, matmul=matmul)
         defect = combine((1., model.mass(velocity)), (shift, linear), (-1., rhs), (response, convection))
@@ -116,14 +109,12 @@ class StageOps:
         modal, physical = model._divergences(velocity, matmul=matmul)
         cont, div = modal.max(), physical.max()
         valid = (cp.isfinite(velocity).all() & cp.isfinite(pressure).all()
-                 & (residual <= _STAGE_TOLERANCE)
+                 & (residual <= STAGE_TOLERANCE)
                  & (cp.maximum(cont, div) <= model.tolerance*(1+cp.abs(velocity).max())))
         return cp.concatenate((linear, cp.stack((residual, cont, div, valid))))
 
     def finish(self, t: float, velocity: cp.ndarray, r: cp.ndarray, embedded: cp.ndarray,
-               linear: cp.ndarray, stages: list[_PendingStage]) -> Trial:
-        rows = cp.stack([stage.metrics for stage in stages]).get()
-        records = checked_stage_records(rows, (stage.pressure for stage in stages),
-                                        backend='CUDA Legendre', equation='MHD')
-        state = _DeviceState(t, records[-1].r, velocity, r, self.model._owner)
+               linear: cp.ndarray, stages: list[PendingStage]) -> Trial:
+        records = download_stage_records(stages, backend='CUDA Legendre', equation='MHD')
+        state = LegendreState(t, records[-1].r, velocity, r, self.model._owner)
         return Trial(state, records, embedded)

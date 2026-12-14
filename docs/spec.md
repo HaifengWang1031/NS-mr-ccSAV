@@ -126,6 +126,13 @@ skew weak convection, all continuity rows and the pressure integral remain
 part of the verification. Physical quadrature divergence is reported separately.
 The CPU implementation retains the broader boundary and time scheme support.
 
+The shared [device stage protocol](../solver/schemes/device_stage.py) keeps the
+time coefficients and acceptance policy in the CUDA-independent solver package.
+Each CUDA adapter checks its own equations before returning a trial summary.
+The [execution guide](architecture-cuda.md) documents data ownership and stream ordering.
+The [adaptive driver](architecture-stepping.md) retains the public keyword arguments,
+observer order and natural-node continuation format.
+
 See the [current capability table](../README.md#当前算法与支持范围),
 [architecture](architecture.md), [registry](../solver/schemes/registry.py), and
 [adaptive rules](../solver/adaptivity/README.md). The dated decisions below retain

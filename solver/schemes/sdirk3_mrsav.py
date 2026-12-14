@@ -1,67 +1,14 @@
 """Four-stage SDIRK3-mr-ccSAV with exactly two frozen scalar corrections per stage."""
-from contextlib import AbstractContextManager
-from typing import Any, NamedTuple, Protocol, cast
+from typing import Any, cast
 
 import numpy as np
 
 from ..core import Trial
 from ..model import EvolutionModel, Model
 from ..momentum import stage_momentum
-from ._sav_stage import STAGE_TOLERANCE as _STAGE_TOLERANCE, StageEquation, solve_sav_stage
-from .sdirk3 import C, D, DHAT, _EMBEDDED_WEIGHTS, embedded_velocity, known_terms
-
-_Term = tuple[float, Any]
-
-
-class _DeviceLoads(NamedTuple):
-    rhs: Any
-    convection: Any
-    checks: Any
-
-
-class _DeviceResponses(NamedTuple):
-    loads: _DeviceLoads
-    v: Any
-    w: Any
-    p: Any
-    q: Any
-
-
-class _DeviceCorrection(NamedTuple):
-    first: Any
-    r: Any
-    factor: Any
-    coupling: Any
-    valid: Any
-
-
-class _StageDevice(Protocol):
-    """One SDIRK3-SAV trial's operations on resident fields and scalars."""
-    @property
-    def context(self) -> AbstractContextManager[Any]: ...
-
-    @property
-    def scalar(self) -> Any: ...
-
-    def nonlinear(self, velocity: Any) -> tuple[Any, Any]: ...
-    def force_term(self, weights: np.ndarray, dt: float) -> _Term: ...
-    def pack_loads(self, rhs: tuple[_Term, ...], convection: list[_Term]) -> Any: ...
-    def solve_stage(self, loads: Any, *, shift: float) -> _DeviceResponses: ...
-    def combine_into(self, out: Any, *terms: _Term) -> None: ...
-    def correct(self, predictor: Any, dt: float, d: float, rhs: Any,
-                solved: _DeviceResponses, lifting: Any) -> _DeviceCorrection: ...
-    def work(self, load: Any, velocity: Any, lifting: Any) -> Any: ...
-    def check(self, velocity: Any, pressure: Any, loads: _DeviceLoads,
-              predictor: Any, correction: _DeviceCorrection, scalar_residual: Any, *,
-              shift: float, dt: float, response: Any) -> tuple[Any, Any]: ...
-    def finish(self, t: float, velocity: Any, r: Any, embedded: Any,
-               linear: Any, stages: list[Any]) -> Trial: ...
-
-
-class _DeviceModel(EvolutionModel, Protocol):
-    nu: float
-
-    def _sdirk3_mrsav_device(self, state: Any) -> _StageDevice: ...
+from ._sav_stage import StageEquation, solve_sav_stage
+from .device_stage import DeviceModel, DeviceStage, WeightedTerm
+from .sdirk3 import _EMBEDDED_WEIGHTS, DHAT, C, D, embedded_velocity, known_terms
 
 
 class SDIRK3MRSAV:
@@ -72,23 +19,23 @@ class SDIRK3MRSAV:
             raise ValueError('gamma must be finite and nonnegative')
         self.gamma = gamma
 
-    def step(self, model: Model | _DeviceModel, state: Any, dt: float) -> Trial:
+    def step(self, model: Model | DeviceModel, state: Any, dt: float) -> Trial:
         return self.step_from_vector(model, state, dt)
 
-    def step_from_vector(self, model: Model | _DeviceModel, state: Any, dt: float,
+    def step_from_vector(self, model: Model | DeviceModel, state: Any, dt: float,
                          old: Any = None) -> Trial:
         """Advance using an optional already packed vector of the same input state."""
         if not np.isfinite(dt) or dt <= 0:
             raise ValueError('Invalid step size')
         create_device = getattr(model, '_sdirk3_mrsav_device', None)
-        device: _StageDevice | None = None if create_device is None else create_device(state)
+        device: DeviceStage | None = None if create_device is None else create_device(state)
         if device is not None:
             with device.context:
                 return self._step(model, state, dt, old, device)
         return self._step(model, state, dt, old, None)
 
-    def _step(self, model: Model | _DeviceModel, state: Any, dt: float,
-              old: Any, device: _StageDevice | None) -> Trial:
+    def _step(self, model: Model | DeviceModel, state: Any, dt: float,
+              old: Any, device: DeviceStage | None) -> Trial:
         initial = velocity = model.vector(state) if old is None else old
         linear: list[Any] = []
         stages: list[Any] = []
@@ -122,7 +69,9 @@ class SDIRK3MRSAV:
                 velocities.append(velocity)
                 scalars.append(stage.r)
             else:
-                packed, work = _pack_device(device, velocity, diffusion, nonlinear, DHAT[i, :i+1], dt)
+                force = device.forcing.term(model, state.t, dt, i)
+                packed, work = _pack_device(device, velocity, diffusion, nonlinear, DHAT[i, :i+1], force)
+                del force
                 del velocity, diffusion
                 if i == 3:
                     # The final loads own all information needed from earlier fields.
@@ -143,16 +92,16 @@ class SDIRK3MRSAV:
         return Trial(model.state(state.t+dt, velocity, scalars[-1]), stages, embedded_velocity(model, velocities))
 
 
-def _pack_device(device: _StageDevice, velocity: Any, diffusion: tuple[_Term, ...],
-                 nonlinear: list[tuple[Any, Any]], weights: np.ndarray, dt: float) -> tuple[Any, Any]:
+def _pack_device(device: DeviceStage, velocity: Any, diffusion: tuple[WeightedTerm, ...],
+                 nonlinear: list[tuple[Any, Any]], weights: np.ndarray, force: WeightedTerm) -> tuple[Any, Any]:
     # Keep the weighted lifting work on the device, without a host float conversion.
     convection = [(w, field) for w, (field, _) in zip(weights, nonlinear, strict=True)]
     lifting = sum(w*value for w, (_, value) in zip(weights, nonlinear, strict=True))
-    rhs = ((1., velocity), device.force_term(weights, dt), *diffusion)
+    rhs = ((1., velocity), force, *diffusion)
     return device.pack_loads(rhs, convection), lifting
 
 
-def _solve_device(model: EvolutionModel, device: _StageDevice, equation: StageEquation,
+def _solve_device(model: EvolutionModel, device: DeviceStage, equation: StageEquation,
                   packed: Any, lifting: Any) -> tuple[Any, Any, Any, Any]:
     """Drop each batch of responses before allocating the next large field."""
     solved = device.solve_stage(packed, shift=equation.shift)
@@ -170,7 +119,7 @@ def _solve_device(model: EvolutionModel, device: _StageDevice, equation: StageEq
     return velocity, update.r, pending, linear
 
 
-def _update_embedded(device: _StageDevice, i: int, initial: Any, embedded: Any, velocity: Any) -> Any:
+def _update_embedded(device: DeviceStage, i: int, initial: Any, embedded: Any, velocity: Any) -> Any:
     """Reuse the first stage's buffer after its last RHS use at stage two."""
     w0, w1, w2, w3 = _EMBEDDED_WEIGHTS
     if i == 0:

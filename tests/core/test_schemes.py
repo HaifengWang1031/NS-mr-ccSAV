@@ -3,6 +3,7 @@ import pytest
 from solver.mac.grid import MACGrid
 from solver.mac_ns import MACNavierStokes
 from solver.core import State
+from solver.schemes.device_stage import StageForcing
 from solver.schemes.sdirk2 import SDIRK2
 from solver.schemes.sdirk2_mrsav import SDIRK2MRSAV
 from solver.schemes.sdirk3 import SDIRK3
@@ -50,3 +51,27 @@ def test_each_stage_laplacian_is_reused(scheme, expected_calls):
     scheme.step(model, State(0.0, u, v, 0.3), 0.03)
 
     assert calls == expected_calls
+
+
+def test_resident_forcing_keeps_each_sample_until_the_last_stage():
+    """Exercise SDIRK3 load history with a callback that recycles one buffer."""
+    model = MACNavierStokes(MACGrid(4, 4), nu=.1)
+    times = []
+    buffer = np.empty(model.grid.size)
+
+    def sample(time, retain):
+        times.append(time)
+        buffer.fill(time**2)
+        return buffer.copy() if retain else buffer
+
+    forcing = StageForcing(sample=sample)
+    start, dt = .5, .25
+    for stage in range(4):
+        weight, load = forcing.term(model, start, dt, stage)
+    nodes = start + dt*np.array([0., .25, .8, 1.])
+    np.testing.assert_allclose(times, nodes)
+    expected = np.array([-1/48, -17/66, 235/528, -1/6]) @ (nodes**2)
+    np.testing.assert_allclose(weight*load, dt*expected, atol=1e-15, rtol=0.)
+    scale, fixed = StageForcing(buffer).term(model, start, dt, 0)
+    assert fixed is buffer and scale == dt/4
+    assert StageForcing().term(model, start, dt, 0) == (0., None)

@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 from skfem import Basis, ElementTriP1, ElementTriP2, ElementVector, MeshTri
 
-from .space import Array, MeshSpace
+from .space import MeshSpace
 
 LID_LENGTH = 1.
 

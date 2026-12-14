@@ -15,7 +15,8 @@ import numpy as np
 from solver.spectral.assembly import Space
 from solver.spectral.solenoidal_woodbury import parity_axes
 
-from ._woodbury_cuda import BatchBLAS, BatchExecution, BoundaryCholesky
+from .._batch_blas import BatchBLAS, BoundaryCholesky
+from .._cuda_graph import GraphExecution
 
 
 class _AxisMatrices(NamedTuple):
@@ -130,7 +131,7 @@ class WoodburySolver:
         # shift too. Python floats would freeze their first values at capture.
         self.mass = cp.empty((), dtype=cp.float64)
         self.viscosity = cp.empty((), dtype=cp.float64)
-        self._execution = BatchExecution()
+        self._execution = GraphExecution()
         self.factorizations = 0
         self.solves = 0
 
@@ -201,7 +202,7 @@ class WoodburySolver:
                 self.viscosity.fill(viscosity)
                 self._key = mass, viscosity
                 self.factorizations += 1
-            result = self._execution.run(solve_pair, load.T)
+            result = self._execution.run_pair(solve_pair, load.T)
             self.solves += 2
             return result
 

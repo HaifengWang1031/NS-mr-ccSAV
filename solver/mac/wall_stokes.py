@@ -1,5 +1,4 @@
 """No-slip MAC Stokes solve by free-slip diagonalization and wall-space CG."""
-from collections.abc import Callable
 from time import perf_counter
 
 import numpy as np
@@ -71,7 +70,9 @@ class WallReducedStokes(TensorStokes):
                 return np.concatenate((a.ravel(), b.ravel()))
 
             def operator(u: Array, v: Array, cross: bool) -> LinearOperator:
-                action: Callable[[Array], Array] = lambda x: apply(x, u, v, cross)
+                def action(x: Array) -> Array:
+                    return apply(x, u, v, cross)
+
                 return LinearOperator((size, size), matvec=action, dtype=float)
 
             self._wall_system = (operator(ub, vb, True), operator(ui, vi, False))

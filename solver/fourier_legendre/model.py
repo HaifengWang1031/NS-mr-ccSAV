@@ -140,11 +140,11 @@ class FourierLegendreMHD:
                 or not np.isfinite([mass, viscosity]).all() or mass < 0 or viscosity < 0
                 or mass+viscosity == 0 or not np.isfinite(rhs).all()):
             raise ValueError('Invalid shifted system')
-        solutions, checks = self.op.solve(rhs, mass, viscosity, self.tolerance)
-        if not checks[:, 2].all():
-            raise RuntimeError(f'Channel spectral solve failed per-column checks: {checks}')
-        return [Response(q, self._pressure, float(check[0]), float(check[3]))
-                for q, check in zip(solutions, checks, strict=True)]
+        solutions, batch = self.op.solve_checked(rhs, mass, viscosity, self.tolerance)
+        if not batch.valid.all():
+            raise RuntimeError(f'Channel spectral solve failed per-column checks: {batch.rows(np)}')
+        return [Response(q, self._pressure, float(error), float(div))
+                for q, error, div in zip(solutions, batch.residual, batch.divergence, strict=True)]
 
     def solve(self, rhs: Array, *, mass: float, viscosity: float) -> SolveResult:
         return self.solve_columns([rhs], mass=mass, viscosity=viscosity)[0]

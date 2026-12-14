@@ -8,6 +8,7 @@ from typing import NamedTuple
 import cupy as cp
 import numpy as np
 
+from solver.column_checks import ColumnChecks
 from solver.spectral import basis
 from solver.spectral.assembly import Array, Space
 from solver.spectral.tensor_stokes import _MassSchurInverse, _TensorInverse
@@ -37,7 +38,6 @@ class _SingleBasis(NamedTuple):
     py: cp.ndarray
     weight: cp.ndarray
     inverse_pressure_mass: cp.ndarray
-
 
 
 _PRECONDITION = cp.ElementwiseKernel(
@@ -266,6 +266,30 @@ class Stokes(VelocityForms):
         assert self._velocity_basis is not None
         return _tensor(load, *self._velocity_basis, factor)
 
+    def _single_correction(self, residual: cp.ndarray, single: _SingleBasis, shift: _Shift,
+                           mass: float, viscosity: float) -> cp.ndarray:
+        """Propose one scaled FP32 pressure update. The caller checks it in FP64."""
+        derivative = np.float32(self._derivative)
+        m, v = np.float32(mass), np.float32(viscosity)
+
+        def schur32(p: cp.ndarray) -> cp.ndarray:
+            t = _TRANSPOSE(p.ravel(), single.px, single.py, self.n, self.width,
+                           derivative, size=2*p.size)
+            u = _tensor(t, single.vqx, single.vqy, shift.approximate)
+            return _DIVERGENCE(u, single.px, single.py, self.n, self.width,
+                               derivative, size=p.size).reshape(p.shape)
+
+        def precondition32(r: cp.ndarray) -> cp.ndarray:
+            z = _tensor(r, single.pqx, single.pqy, single.weight, mean_zero=True)
+            return _PRECONDITION(z, r, single.inverse_pressure_mass, m, v, z)
+
+        peak = cp.max(cp.abs(residual), axis=1, keepdims=True)
+        r32 = (residual/cp.where(peak > 0., peak, 1.)).astype(cp.float32)
+        target32 = row_dot(r32, r32, axis=1, keepdims=True)*np.float32(_REFINE_RTOL**2)
+        delta, it = pcg(r32, schur32, precondition32, target32, min(45, self.max_iterations))
+        self.refinement_iterations += it
+        return delta.astype(cp.float64)*peak
+
     def _pressure(self, rhs: cp.ndarray, shift: _Shift, mass: float, viscosity: float
                   ) -> tuple[cp.ndarray, cp.ndarray | None, cp.ndarray]:
         # Normalize each lane so squaring neither loses small RHS nor overflows large ones.
@@ -301,27 +325,10 @@ class Stokes(VelocityForms):
         residual = rhs
         single = self._single if mass and viscosity else None
         if single is not None:
-            derivative = np.float32(self._derivative)
-            m, v = np.float32(mass), np.float32(viscosity)
-
-            def schur32(p: cp.ndarray) -> cp.ndarray:
-                t = _TRANSPOSE(p.ravel(), single.px, single.py, self.n, self.width,
-                               derivative, size=2*p.size)
-                u = _tensor(t, single.vqx, single.vqy, shift.approximate)
-                return _DIVERGENCE(u, single.px, single.py, self.n, self.width,
-                                   derivative, size=p.size).reshape(p.shape)
-
-            def precondition32(r: cp.ndarray) -> cp.ndarray:
-                z = _tensor(r, single.pqx, single.pqy, single.weight, mean_zero=True)
-                return _PRECONDITION(z, r, single.inverse_pressure_mass, m, v, z)
-
+            # Keep only updates that reduce every unfinished lane's squared
+            # defect by a factor of 100. Otherwise resume from the last good seed.
             for _ in range(_REFINE_STEPS):
-                peak = cp.max(cp.abs(residual), axis=1, keepdims=True)
-                r32 = (residual/cp.where(peak > 0., peak, 1.)).astype(cp.float32)
-                target32 = row_dot(r32, r32, axis=1, keepdims=True)*np.float32(_REFINE_RTOL**2)
-                delta, it = pcg(r32, schur32, precondition32, target32, min(45, self.max_iterations))
-                self.refinement_iterations += it
-                candidate = delta.astype(cp.float64)*peak
+                candidate = self._single_correction(residual, single, shift, mass, viscosity)
                 if seed is not None:
                     candidate += seed
                 correction, new_residual, error = defect(candidate)
@@ -331,6 +338,7 @@ class Stokes(VelocityForms):
                     break
                 seed, residual, norms = candidate, new_residual, error
 
+        # An inaccurate seeded solve gets a final FP64 solve from the original RHS.
         candidate, it = pcg(residual, schur, precondition, target, self.max_iterations)
         self.total_iterations += it
         if seed is not None:
@@ -381,11 +389,11 @@ class Stokes(VelocityForms):
         self.solve_calls += 1
         self.right_hand_sides += load.shape[0]
         metrics = self._metrics(velocity, pressure, load, continuity, mass, viscosity)
-        metrics[:, 2] *= valid
-        return velocity, pressure, metrics
+        checked = metrics._replace(valid=metrics.valid & valid)
+        return velocity, pressure, checked.rows(cp)
 
     def _metrics(self, velocity: cp.ndarray, pressure: cp.ndarray, load: cp.ndarray,
-                 continuity: cp.ndarray, mass: float, viscosity: float) -> cp.ndarray:
+                 continuity: cp.ndarray, mass: float, viscosity: float) -> ColumnChecks:
         # Check the natural-order weak equations, independently of the
         # transformed inverse and of the recursive Krylov residual.
         momentum = self._momentum(velocity, mass, viscosity)
@@ -400,4 +408,4 @@ class Stokes(VelocityForms):
         finite = (cp.isfinite(velocity).all(axis=1) & cp.isfinite(pressure).all(axis=1)
                   & cp.isfinite(mom_error) & cp.isfinite(div_error))
         valid = finite & (mom_error <= 100*self.tolerance) & (div_error <= 100*self.tolerance)
-        return cp.stack((mom_error, div_error, valid), axis=1)
+        return ColumnChecks(mom_error, div_error, valid)

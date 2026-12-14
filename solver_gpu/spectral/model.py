@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -14,41 +13,26 @@ from solver.spectral.lifting import LidLifting
 from solver.spectral.mass import TensorMass
 from solver.spectral.solenoidal_lifting import SolenoidalLid
 
+from .._state import DeviceSolution, LegendreState
+
 if TYPE_CHECKING:
     import cupy as cp
 
+    from solver.schemes.device_stage import DeviceStage
+
+    from .._cuda_graph import GraphExecution
     from ._solenoidal import CurlStokes
-    from ._stage_ops import StageOps
     from ._stokes import Stokes
-    from ._woodbury_cuda import BatchExecution
 
 Array = NDArray[np.float64]
 _DIAGNOSTICS = ('kinetic', 'modified_energy', 'divergence_inf', 'h1_seminorm_squared')
-
-
-@dataclass(frozen=True, slots=True)
-class _DeviceState:
-    t: float
-    r: float  # Host mirror for the shared adaptive controller.
-    velocity: cp.ndarray
-    scalar: cp.ndarray
-    owner: object
-    physical_divergence: float | None = None
-
-
-@dataclass(slots=True)
-class _Solution:
-    velocity: cp.ndarray
-    pressure: cp.ndarray
-    residual: float
-    divergence_inf: float
 
 
 class _LegendreFields:
     """Full velocity fields and transport shared by the two Legendre pressure spaces."""
 
     _stokes: Stokes | CurlStokes
-    _stage_checks: BatchExecution | None = None
+    _stage_checks: GraphExecution | None = None
     _first_constraint: int
     _extra: str
 
@@ -127,7 +111,7 @@ class _LegendreFields:
         field = self._field(sample, blocking=True)
         return field.copy() if retain and isinstance(sample, self._cp.ndarray) else field
 
-    def upload_state(self, state: State) -> _DeviceState:
+    def upload_state(self, state: State) -> LegendreState:
         """Upload a CPU Legendre state in [x mode, y mode] order."""
         shape = (self.space.size, self.space.size)
         if (not isinstance(state.u, np.ndarray) or not isinstance(state.v, np.ndarray)
@@ -138,7 +122,7 @@ class _LegendreFields:
             velocity = self._field(np.concatenate((state.u.ravel(), state.v.ravel())))
             return self.state(float(state.t), velocity, float(state.r))
 
-    def download_state(self, state: _DeviceState) -> State:
+    def download_state(self, state: LegendreState) -> State:
         with self._device:
             u, v = self.vector(state).get().reshape(2, self.space.size, self.space.size)
         return State(state.t, u, v, state.r)
@@ -152,16 +136,16 @@ class _LegendreFields:
         with self._device:
             return p.get()
 
-    def vector(self, state: _DeviceState) -> cp.ndarray:
-        if not isinstance(state, _DeviceState) or state.owner is not self._owner:
+    def vector(self, state: LegendreState) -> cp.ndarray:
+        if not isinstance(state, LegendreState) or state.owner is not self._owner:
             raise ValueError(f'expected a device state from this {type(self).__name__} model')
         return state.velocity
 
-    def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> _DeviceState:
+    def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> LegendreState:
         with self._device:
-            return _DeviceState(t, r, self._field(velocity), self._cp.asarray(r, dtype=self._cp.float64), self._owner)
+            return LegendreState(t, r, self._field(velocity), self._cp.asarray(r, dtype=self._cp.float64), self._owner)
 
-    def _sdirk3_mrsav_device(self, state: _DeviceState) -> StageOps:
+    def _sdirk3_mrsav_device(self, state: LegendreState) -> DeviceStage:
         from ._stage_ops import StageOps
 
         self.vector(state)
@@ -193,16 +177,16 @@ class _LegendreFields:
         raise NotImplementedError
 
     def solve(self, rhs: cp.ndarray, *, mass: float, viscosity: float,
-              with_boundary_data: bool = True) -> _Solution:
+              with_boundary_data: bool = True) -> DeviceSolution:
         """Solve shifted Stokes for one resident coefficient vector."""
         return self._solve_columns([rhs], mass, viscosity, with_boundary_data)[0]
 
-    def solve_columns(self, columns: Sequence[cp.ndarray], *, mass: float, viscosity: float) -> list[_Solution]:
+    def solve_columns(self, columns: Sequence[cp.ndarray], *, mass: float, viscosity: float) -> list[DeviceSolution]:
         """Solve independent coefficient columns; only the first carries the wall lift."""
         return self._solve_columns(columns, mass, viscosity, True)
 
     def _solve_columns(self, columns: Sequence[cp.ndarray], mass: float, viscosity: float,
-                       with_boundary_data: bool) -> list[_Solution]:
+                       with_boundary_data: bool) -> list[DeviceSolution]:
         if not columns:
             return []
         with self._device:
@@ -216,10 +200,10 @@ class _LegendreFields:
             for v, p, (residual, continuity, valid), physical in zip(velocity, pressure, metrics.get(), norms, strict=True):
                 if not valid or not np.isfinite(physical):
                     raise RuntimeError(f'CUDA spectral Stokes residual={residual:.3e}, continuity={continuity:.3e}')
-                result.append(_Solution(v, p, float(residual), float(physical)))
+                result.append(DeviceSolution(v, p, float(residual), float(physical)))
             return result
 
-    def diagnostics(self, state: _DeviceState) -> dict[str, float]:
+    def diagnostics(self, state: LegendreState) -> dict[str, float]:
         velocity = self.vector(state)
         with self._device:
             if self._lifting is not None:
@@ -307,17 +291,17 @@ class CudaSolenoidalSpectral(_LegendreFields):
         self.pressure_space = Space(space.size+2, space.lx, space.ly)
         self._closed = False
         try:
+            from .._cuda_graph import GraphExecution
             from ._solenoidal import CurlStokes
-            from ._woodbury_cuda import BatchExecution
 
             with self._device:
                 self._stokes = CurlStokes(space, tolerance, linear_solver)
                 self._set_lifting(lifting)
-                self._stage_checks = BatchExecution()
+                self._stage_checks = GraphExecution()
         except (ImportError, OSError) as exc:
             raise RuntimeError('CudaSolenoidalSpectral requires the gpu-fem extra') from exc
 
-    def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> _DeviceState:
+    def state(self, t: float, velocity: cp.ndarray, r: float = 0.) -> LegendreState:
         if not np.isfinite([t, r]).all():
             raise ValueError('Expected finite time and scalar')
         state = super().state(t, velocity, r)

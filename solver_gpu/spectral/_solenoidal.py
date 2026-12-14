@@ -9,12 +9,14 @@ import cupy as cp
 import numpy as np
 from cupyx.scipy.sparse import csr_matrix
 
+from solver.column_checks import ColumnChecks
 from solver.spectral.assembly import Space
 from solver.spectral.solenoidal import SolenoidalStokes
 from solver.spectral.solenoidal_pressure import PressureRecovery
 
 from .._stage_arrays import combine
 from ._helmholtz import MassInverse
+from ._layout import StokesBatch
 from ._stokes import VelocityForms
 
 if TYPE_CHECKING:
@@ -161,11 +163,7 @@ class CurlStokes(VelocityForms):
             return self._checked(load, rhs, velocity, defect)
 
         packed = self.reduced.solve_refined(load, mass, viscosity, self._refined)
-        # Independent snapshots of all three results survive subsequent graph replays.
-        count = len(load)
-        velocity = packed[:load.size].reshape(load.shape)
-        pressure = packed[load.size:-3*count].reshape(count, -1)
-        return velocity, pressure, packed[-3*count:].reshape(count, 3)
+        return StokesBatch.unpack(packed, load, self._pressure.weights.size)
 
     def _refined(self, columns: cp.ndarray) -> cp.ndarray:
         """One correction using the full momentum defect and the same shift factors."""
@@ -179,11 +177,10 @@ class CurlStokes(VelocityForms):
         coefficients -= system.apply(self._zt(defect).T)
         velocity = self._z(coefficients.T)
         defect = self._momentum(velocity, system.mass, system.viscosity) - load
-        results = self._checked(load, rhs, velocity, defect)
-        return cp.concatenate([part.ravel() for part in results])
+        return self._checked(load, rhs, velocity, defect).pack(cp)
 
     def _checked(self, load: cp.ndarray, rhs: cp.ndarray, velocity: cp.ndarray,
-                 defect: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+                 defect: cp.ndarray) -> StokesBatch:
         pressure = self._pressure.recover(defect)
 
         # Check both the curl tests and every original momentum row after recovery.
@@ -194,4 +191,4 @@ class CurlStokes(VelocityForms):
         norm = cp.max(cp.abs(velocity), axis=1)
         valid = (cp.isfinite(norm) & cp.isfinite(pressure).all(axis=1)
                  & (residual <= self.tolerance) & (divergence <= self.tolerance*(1.+norm)))
-        return velocity, pressure, cp.stack((residual, divergence, valid), axis=1)
+        return StokesBatch(velocity, pressure, ColumnChecks(residual, divergence, valid).rows(cp))

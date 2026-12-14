@@ -6,15 +6,18 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from solver.column_checks import ColumnChecks
 from solver.fourier_legendre import ChannelState, FourierLegendreMHD
 from solver.fourier_legendre.fields import Transforms
 from solver.fourier_legendre.model import Response, diagnostics
 from solver.fourier_legendre.space import Array
-from ..spectral.model import _DeviceState
+
+from .._state import LegendreState
 
 if TYPE_CHECKING:
     import cupy as cp
-    from ._stage import StageOps
+
+    from solver.schemes.device_stage import DeviceStage
 
 
 class CudaFourierLegendreMHD:
@@ -27,7 +30,8 @@ class CudaFourierLegendreMHD:
             raise ValueError('CUDA channel requires the constant pressure gradient')
         try:
             import cupy as cp
-            from ._stage import DeviceDiagonal
+
+            from ._diagonal import DeviceDiagonal
         except (ImportError, OSError) as exc:
             raise RuntimeError('CUDA Fourier–Legendre requires the gpu-fem environment') from exc
         self.cpu, self._cp, self._device = cpu, cp, cp.cuda.Device(device)
@@ -49,25 +53,25 @@ class CudaFourierLegendreMHD:
             raise ValueError('Wrong CUDA device')
         return cp.asarray(y, dtype=cp.float64, order='C', blocking=True)
 
-    def initial(self) -> _DeviceState:
+    def initial(self) -> LegendreState:
         return self.upload_state(self.cpu.initial())
 
-    def upload_state(self, state: ChannelState) -> _DeviceState:
+    def upload_state(self, state: ChannelState) -> LegendreState:
         return self.state(state.t, self.cpu.vector(state), state.r)
 
-    def download_state(self, state: _DeviceState) -> ChannelState:
+    def download_state(self, state: LegendreState) -> ChannelState:
         with self._device:
             return self.cpu.state(state.t, self.vector(state).get(), state.r)
 
-    def state(self, t: float, velocity: Any, r: float = 0.) -> _DeviceState:
+    def state(self, t: float, velocity: Any, r: float = 0.) -> LegendreState:
         with self._device:
             y = self._field(velocity)
             if not np.isfinite([t, r]).all() or not self._finite_velocity(y):
                 raise ValueError('Invalid CUDA channel state')
-            return _DeviceState(t, float(r), y, self._cp.asarray(float(r)), self._owner)
+            return LegendreState(t, float(r), y, self._cp.asarray(float(r)), self._owner)
 
-    def vector(self, state: _DeviceState) -> cp.ndarray:
-        if not isinstance(state, _DeviceState) or state.owner is not self._owner:
+    def vector(self, state: LegendreState) -> cp.ndarray:
+        if not isinstance(state, LegendreState) or state.owner is not self._owner:
             raise ValueError('Expected a state owned by this CUDA channel')
         return state.velocity
 
@@ -102,16 +106,17 @@ class CudaFourierLegendreMHD:
             rhs = self._cp.stack([self._field(v) for v in columns])
             z, metrics = self.op.solve(rhs, mass, viscosity, self.tolerance)
             checks = metrics.get()
-            if not checks[:, 2].all():
+            batch = ColumnChecks.from_rows(checks)
+            if not batch.valid.all():
                 raise RuntimeError(f'CUDA channel per-column failure: {checks}')
-            return [Response(z[i], self.pressure, float(c[0]), float(c[3]))
-                    for i, c in enumerate(checks)]
+            return [Response(z[i], self.pressure, float(batch.residual[i]), float(batch.divergence[i]))
+                    for i in range(len(z))]
 
-    def diagnostics(self, state: _DeviceState) -> dict[str, float]:
+    def diagnostics(self, state: LegendreState) -> dict[str, float]:
         with self._device:
             return diagnostics(self.transforms, self.vector(state), self.nu, self.cpu.drive, state.r)
 
-    def _sdirk3_mrsav_device(self, state: _DeviceState) -> StageOps:
+    def _sdirk3_mrsav_device(self, state: LegendreState) -> DeviceStage:
         from ._stage import StageOps
         self.vector(state)
         return StageOps(self, state)
