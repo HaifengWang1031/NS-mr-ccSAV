@@ -50,7 +50,7 @@ accepts explicit old/new pairs and compares matching runs at the same nodes.
 Validate provenance, checksums, sampled fields, stage defects and diagnostics
 before reporting timings. See [validation and limits](validation.md#fourier-single).
 
-[Fourier–Legendre channel MHD](fourier-legendre-mhd.md) uses one periodic wavelength,
+The [Fourier–Legendre Bandaru channel](fourier-legendre-mhd.md) uses one periodic wavelength,
 no-slip walls, prescribed sinusoidal normal flux and an independent pressure-driven
 mean flow. Check both solenoidal fields in modal and physical space, each shifted
 column and the weighted energy exchange. Use a primitive-variable manufactured
@@ -59,6 +59,42 @@ and SAV SDIRK3. Resident CUDA supports the constant drive with SDIRK3-mr-ccSAV.
 Distinguish matched-time joint PI, independent trajectories and windowed replay.
 Sweep Q by preserving physical fields under the change of magnetic energy weight.
 A window drift test cannot certify a bifurcation or a steady solution.
+
+[Free magnetic tearing](tearing.md) shares the Fourier–Legendre operators and
+resident CUDA path. Use stationary no-slip walls at $y=\pm h$, $h=4$, zero wall
+potential and no drive. Set $B=(-A_y,A_x)$ and $J=-\Delta A$. Project the tapered
+potential in magnetic energy, retaining the mean and both perturbation harmonics.
+For $X=x/h$, $Z=y/h$, use $\kappa=hk$, $U=hu$, $H=hB$ and $a=A$. Divide both
+diffusivities and both nonlinear coefficients by $h^2$. Physical time, the SAV
+scalar, integrated energy and dissipation are unchanged. Keep `project` and
+`evaluate` in internal units. `physical_fields` and `flux` take physical axes
+and return arrays in `[x,y]` order. Convert internal vorticity, current and
+pointwise divergences to physical units by dividing by $h^2$.
+For archived node diagnostics divide `centerline_velocity` and `core_normal_rms`
+by $h$ and `core_magnetic_energy` by $h^2$. Leave the modal constraint residual
+in solver units.
+
+For both channel models, split the wall basis by parity at $n\ge 128$.
+Keep both blocks, merge by diffusion eigenvalue and reuse each transform for
+both Fourier phases. Check the mean and nonzero modes against a full solve,
+including the energy metric and physical reconstruction. CUDA graph replay
+shares each transform across right-hand sides and retains per-column checks.
+
+The tearing run uses SDIRK3-mr-ccSAV with I control. Enforce $|r|\le 10^{-4}$
+at accepted endpoints. Record stage and trial scalars separately. Production
+runs cap the physical step at $1.6/K$ or less for Fourier cutoff $K$.
+This empirical limit does not guarantee stability. Bind restart coefficients
+to the actual basis, including SVD signs. Keep requested and nearest accepted
+times distinct.
+
+The `raw` archive stores modal states and flux at every frame. The read-only
+report accepts `full` and `validation` archives. Both store measurements at
+every frame. Use `field_indices` to locate ordinary Legendre coefficients
+at all frames (`full`) or selected frames (`validation`). The mean velocity
+row stores axial velocity. The remaining velocity rows store the stream function.
+Differentiate the magnetic potential before sampling current on the diagnostic
+grid in `[y,x]` order. Report missing islands as gaps. Check spatial and temporal
+refinement independently. See [validation and limits](validation.md).
 
 [Legendre MHD](legendre-mhd.md) combines no-slip curl velocities with Dirichlet
 magnetic potentials. Use full polynomial divergence checks for both fields,

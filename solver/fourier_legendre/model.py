@@ -44,9 +44,17 @@ class FourierLegendreMHD:
         if (not np.isfinite([beta, epsilon, Q, drive, wall_amplitude, tolerance]).all()
                 or min(beta, epsilon, Q, tolerance) <= 0):
             raise ValueError('Require positive beta, epsilon, Q, tolerance and finite data')
-        self.space, self.nu, self.eta = space, epsilon, 1/beta
-        self.Q, self.beta, self.drive, self.wall_amplitude = Q, beta, drive, wall_amplitude
-        self.c, self.m = self.eta/space.kappa, space.kappa/Q
+        self.Q: float | None = Q
+        self.beta: float | None = beta
+        self._build(space, nu=epsilon, eta=1/beta, c=(1/beta)/space.kappa, m=space.kappa/Q,
+                    drive=drive, wall_amplitude=wall_amplitude, tolerance=tolerance)
+
+    def _build(self, space: ChannelSpace, *, nu: float, eta: float, c: float, m: float,
+               drive: float, wall_amplitude: float, tolerance: float) -> None:
+        """Set both nonlinear coefficients before constructing the energy coordinates."""
+        self.space, self.nu, self.eta = space, nu, eta
+        self.drive, self.wall_amplitude = drive, wall_amplitude
+        self.c, self.m = c, m
         self.weight, self.tolerance = self.m/self.c, tolerance
         self.modes = Modes.build(space, self.weight)
         self.op = Diagonal(space, self.modes, self.eta/self.nu)

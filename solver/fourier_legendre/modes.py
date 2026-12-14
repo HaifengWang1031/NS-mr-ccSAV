@@ -11,6 +11,43 @@ from ..column_checks import ColumnChecks
 from .space import Array, ChannelSpace, derivative
 
 
+def _energy_modes(mass: Array, weighted_curl: Array, driver: str) -> tuple[Array, Array]:
+    """Whiten M=R.T@R and factor the weighted curl without squaring its condition number."""
+    R = cholesky(mass)
+    whitened = solve_triangular(R, weighted_curl.T, trans='T').T
+    _, singular, vh = svd(whitened, full_matrices=False, lapack_driver=driver)
+    V = solve_triangular(R, vh[::-1].T)
+    V *= np.sign(V[np.argmax(abs(V), axis=0), np.arange(len(V))])
+    lam = singular[::-1]**2
+    if lam[0] <= 0.:
+        raise ArithmeticError('Nonpositive channel diffusion eigenvalue')
+    return lam, V
+
+
+def _parity_modes(raw: tuple[Array, Array, Array], wave: float, norm: Array,
+                  weight: float, mean_flow: bool, maps: Array, values: Array) -> None:
+    """Diagonalize both parity blocks, then merge their eigenmodes in frequency order."""
+    maps.fill(0.)
+    for parity in (0, 1):
+        same, opposite = slice(parity, None, 2), slice(1-parity, None, 2)
+        # A derivative flips parity. Only the mean flow uses the axial
+        # velocity itself as the primary polynomial instead of a potential.
+        axial, curl = (same, opposite) if mean_flow else (opposite, same)
+        u, p, j = (np.ascontiguousarray(a[rows, same])
+                   for a, rows in zip(raw, (axial, same, curl)))
+        transverse = wave*p
+        mass = (u.T*norm[axial])@u+(transverse.T*norm[same])@transverse
+        lam, V = _energy_modes(mass, np.sqrt(norm[curl])[:, None]*j, 'gesdd')
+        V /= np.sqrt(weight)
+        values[same] = lam
+        maps[0, same, axial] = (u@V).T
+        maps[1, same, same] = (p@V).T
+        maps[2, same, curl] = (j@V).T
+    order = np.argsort(values, kind='stable')
+    values[:] = values[order]
+    maps[:] = maps[:, order]
+
+
 @dataclass(frozen=True)
 class Modes:
     # All maps have layout [field, Fourier row, input mode, Legendre degree].
@@ -28,20 +65,13 @@ class Modes:
         for field in range(2):
             for k in range(space.kmax+1):
                 u, p, curl = space.raw(bool(field), k)
+                if space.n >= 128:
+                    _parity_modes((u, p, curl), k*space.kappa, norm, weight if field else 1.,
+                                  field == 0 and k == 0, maps[:, field, k], values[field, k])
+                    continue
                 transverse = k*space.kappa*p
                 mass = (u.T*norm)@u+(transverse.T*norm)@transverse
-                # Whiten M=R^T R and factor the weighted curl rather than its
-                # normal equations. Squaring the condition number loses accuracy
-                # in the low eigenmodes on fine wall-normal spaces.
-                R = cholesky(mass)
-                weighted = np.sqrt(norm)[:, None]*curl
-                whitened = solve_triangular(R, weighted.T, trans='T').T
-                _, singular, vh = svd(whitened, full_matrices=False, lapack_driver='gesvd')
-                V = solve_triangular(R, vh[::-1].T)
-                V *= np.sign(V[np.argmax(abs(V), axis=0), np.arange(space.n)])
-                lam = singular[::-1]**2
-                if lam[0] <= 0.:
-                    raise ArithmeticError('Nonpositive channel diffusion eigenvalue')
+                lam, V = _energy_modes(mass, np.sqrt(norm)[:, None]*curl, 'gesvd')
                 if field:
                     V /= np.sqrt(weight)
                 maps[:, field, k] = (np.stack((u, p, curl))@V).transpose(0, 2, 1)

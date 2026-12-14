@@ -19,10 +19,34 @@ class DeviceDiagonal(Diagonal):
 
     def __init__(self, cpu: FourierLegendreMHD, graph: bool) -> None:
         super().__init__(cpu.space, cpu.modes, cpu.eta/cpu.nu, cp)
+        # The partner permutation may have made the row map strided. Convert
+        # it once, before any graph reserves its own temporary storage.
+        self.transverse = cp.ascontiguousarray(self.transverse)
         self.graph = graph
         self._blas = BatchBLAS() if graph else None
         self._execution = GraphExecution() if graph else None
         self._stream = cp.cuda.get_current_stream()
+
+    def rows(self, vector: cp.ndarray, maps: cp.ndarray) -> cp.ndarray:
+        """Apply one map per mode, sharing it across all right-hand sides.
+
+        The load projection uses the transpose of the synthesis table. Both
+        directions use its original storage. Only small vectors are rearranged.
+        """
+        if self._blas is None:
+            return super().rows(vector, maps)
+        self._blas.bind()
+        batched = vector.ndim == maps.ndim
+        rows = cp.moveaxis(vector, 0, -2) if batched else vector[..., None, :]
+        left = cp.ascontiguousarray(rows).reshape(1, -1, *rows.shape[-2:])
+        transposed = not maps.flags.c_contiguous and maps.swapaxes(-1, -2).flags.c_contiguous
+        table = maps.swapaxes(-1, -2) if transposed else cp.ascontiguousarray(maps)
+        right = table.reshape(1, -1, *table.shape[-2:])
+        if left.shape[1] != right.shape[1] or left.shape[-1] != maps.shape[-2]:
+            raise ValueError('Incompatible channel row maps')
+        product = self._blas.product(left, right, transpose_b=transposed)
+        out = product.reshape(*rows.shape[:-1], maps.shape[-1])
+        return cp.moveaxis(out, -2, 0) if batched else out[..., 0, :]
 
     def matmul(self, left: Any, right: Any) -> Any:
         if self._blas is None:

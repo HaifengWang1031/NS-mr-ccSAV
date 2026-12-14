@@ -46,6 +46,22 @@
 [运行记录](architecture-records.md#保存布局与分析约定) 解释运行身份、数据布局和只读分析。
 [自然节点续算](architecture-records.md#mac-自然节点检查点) 还需要下一步长、接受历史和计数。
 
+### 自由磁撕裂
+
+1. [TearingModel](../solver/fourier_legendre/tearing.py) 负责静壁、零驱动、初始磁势投影和物理量换算。
+   半高 $h=4$。内部坐标为 $(x/h,y/h)$，速度和磁场乘 $h$，时间和磁势不变。
+   [CUDA 模型](../solver_gpu/fourier_legendre/model.py) 复用 CPU 的系数和基。
+2. 通道共用的 [Modes.build](../solver/fourier_legendre/modes.py) 在法向模态数 $n<128$ 时整块分解，
+   $n\ge 128$ 时分别白化奇偶两块，按扩散特征值合并，保留两支和平均模态。
+   [CUDA 图](../solver_gpu/fourier_legendre/_diagonal.py) 的同一模态多列右端共用变换表，逐列检查完整散度。
+3. [运行入口](../tools/tearing.py) 管理步长、HDF5 分块和清单。[检查点](../run_support/tearing.py)
+   绑定实际模态基和运行身份，保存自然接受态、控制器历史和快照游标。
+   [快照归档](../tools/tearing_frames.py) 将模态转为普通 Legendre 系数，按归档策略保留全场。
+4. [单帧诊断](../postprocess/tearing.py) 区分半深度磁岛全宽与电流片半高全宽。
+   [时序分析](../postprocess/tearing_history.py) 和[报告](../tools/report_tearing.py) 只读指定的
+   `full` 或 `validation` 档案，核对清单、分块和检查点。按实际时刻统计，分块交界的同一
+   接受节点只计一次。见[实验设置](tearing.md)与[验证记录](validation.md)。
+
 ## 修改从哪里开始
 
 | 修改对象 | 归属与阅读入口 | 修改时保留的约定 |
