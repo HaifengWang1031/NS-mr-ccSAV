@@ -1,7 +1,4 @@
-"""Optional CUDA realization of the Dirichlet-combined Legendre model."""
+"""Compatibility imports for solver.spectral.cuda."""
+from solver.spectral.cuda import CudaLegendreMHD, CudaLegendreMHDLid, CudaSolenoidalSpectral, CudaSpectral
 
-from .mhd import CudaLegendreMHD
-from .mhd_lid import CudaLegendreMHDLid
-from .model import CudaSolenoidalSpectral, CudaSpectral
-
-__all__ = ['CudaLegendreMHD', 'CudaLegendreMHDLid', 'CudaSpectral', 'CudaSolenoidalSpectral']
+__all__ = ['CudaLegendreMHD', 'CudaLegendreMHDLid', 'CudaSolenoidalSpectral', 'CudaSpectral']

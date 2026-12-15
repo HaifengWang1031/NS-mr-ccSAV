@@ -17,7 +17,7 @@ def test_compact_cuda_replay_preserves_both_fields_and_embedded_states(graph: bo
         if exc.status in (35, 100):
             pytest.skip(f'CUDA device unavailable: {exc}')
         raise
-    from solver_gpu.fourier_legendre import CudaFourierLegendreMHD
+    from solver.fourier_legendre.cuda import CudaFourierLegendreMHD
 
     space = TearingParameters().space(4, 128)
     dense = TearingModel(space)

@@ -125,6 +125,27 @@ t = 0.50   max error = 3.52e-10   max div = 5.90e-32
 
 单卡 CUDA 使用 FP64 和共享的 `SDIRK3MRSAV`，支持固定步长、给定步长序列和自适应推进。模型显式上传初态、下载结果。设备不可用时会报错。
 
+**先选空间方法，再选设备。** 五个包都提供 `create_model`，默认使用 CPU。下面用同一网格和黏性系数分别构造模型。只有最后一行需要 CUDA 环境。
+
+```python
+from solver import mac
+from solver.mac.grid import MACGrid
+
+grid = MACGrid(32, 32)
+cpu = mac.create_model(grid, nu=0.01)
+gpu = mac.create_model(grid, nu=0.01, backend="cuda")
+```
+
+| 入口 | 如何选择方程和边界条件 |
+| --- | --- |
+| [mac](solver/mac/factory.py) | 齐次壁面，CPU 的 Stokes 求解器由 `stokes_backend` 指定 |
+| [fourier](solver/fourier/factory.py) | `equation="ns"`、`"mhd"` 或 `"forced"` |
+| [spectral](solver/spectral/factory.py) | `equation="ns"` 为混合形式，`"solenoidal"` 为旋度基，另有 `"mhd"` 和 `"mhd_lid"` |
+| [fourier_legendre](solver/fourier_legendre/factory.py) | 传入通道空间及物理参数，或传入已经建好的通道或撕裂模模型复用基表 |
+| [fem](solver/fem/factory.py) | 封闭域 Taylor–Hood。开放圆柱流仍用 CPU 的 `OpenFlowModel` |
+
+原有模型类仍可直接构造。新代码从 `solver.<方法>.cuda` 导入设备类，旧的 `solver_gpu` 公开入口保留转发。迁移已有脚本和续算时请看[兼容说明](docs/adr/0005-cuda-ownership.md)。
+
 在带 NVIDIA 驱动的 Linux x86-64 环境中，按用途选择一个依赖组。两个组固定了不同的 cuBLAS 版本，请分开安装。
 
 | 依赖组 | 支持的模型 |
@@ -150,11 +171,11 @@ from solver.core import State
 from solver.integrate import integrate
 from solver.mac.grid import MACGrid
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
-from solver_gpu.mac import CudaMAC
+from solver.mac import create_model
 
 grid = MACGrid(32, 32)
 initial = State(0., np.zeros((grid.ny, grid.nx + 1)), np.zeros((grid.ny + 1, grid.nx)))
-gpu = CudaMAC(grid, nu=0.01)
+gpu = create_model(grid, nu=0.01, backend="cuda")
 result = integrate(gpu, SDIRK3MRSAV(), gpu.upload_state(initial), [0.001])
 assert result.status == "complete", result.error
 final = gpu.download_state(result.final)
@@ -168,6 +189,8 @@ PY
 </details>
 
 ## 性能对照
+
+[CPU 与 CUDA 布局迁移验证](docs/validation.md#cuda-layout)列出六组算例的数值误差以及同一张 RTX 3060 Ti 上的定步和变步长计时。
 
 双周期 Fourier 的[新旧版本对照](docs/validation.md#fourier-single)分别列出固定步和 PI 自适应验证。可用[固定步基准](tools/benchmark_fourier.py)生成运行记录，再用[只读报告](tools/report_fourier.py)配对核验。
 
@@ -186,7 +209,7 @@ PY
 
 | 要做的事 | 从这里开始 |
 | --- | --- |
-| 跟读一次三阶 SAV 试步 | [架构导航](docs/architecture.md#跟读一次三阶-sav-试步) · [CPU 求解器](solver/) · [CUDA 后端](solver_gpu/) |
+| 跟读一次三阶 SAV 试步 | [架构导航](docs/architecture.md#跟读一次三阶-sav-试步) · [求解器](solver/) · [CUDA 阶段与工作区](docs/architecture-cuda.md) |
 | 追踪一次拒步或 GPU 残差报错 | [提交与回调顺序](docs/architecture-stepping.md#试步拒步与提交) · [设备阶段与工作区](docs/architecture-cuda.md) |
 | 保存结果与续算 | [运行记录与来源](run_support/README.md) · [MAC 检查点](run_support/README.md#mac-自然节点续算) |
 | 对照不同算法 | [Legendre 基准与离线报告](tools/README.md#solenoidal-benchmark) · [有限元 CPU/GPU 对照](tools/README.md#cuda-fem) |

@@ -12,8 +12,8 @@ from solver.spectral.magnetic import MagneticSolver as HostSolver
 from solver.spectral.magnetic import _Axis as HostAxis
 from solver.spectral.magnetic import _finite
 
-from .._batch_blas import BatchBLAS, BoundaryCholesky
-from .._cuda_graph import GraphExecution
+from solver.cuda.blas import BatchBLAS, BoundaryCholesky
+from solver.cuda.graph import GraphExecution
 
 
 class _Axis:

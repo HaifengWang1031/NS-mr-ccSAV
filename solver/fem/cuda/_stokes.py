@@ -12,7 +12,7 @@ from nvmath.sparse.advanced import DirectSolver, DirectSolverMatrixType
 from solver.fem import FEMModel
 from solver.schemes.device_stage import DeviceLoads, DeviceResponses
 
-from .._stage_arrays import combine, dot
+from solver.cuda.stage_arrays import combine, dot
 from ._assembly import shifted_system
 from ._quadrature import DeviceQuadrature
 

@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 
 from run_support.source import benchmark_provenance, digest
-from solver.fourier_legendre import ChannelSpace, FourierLegendreMHD
+from solver.fourier_legendre import ChannelSpace, FourierLegendreMHD, create_model
 from solver.core import Scheme
 from solver.integrate import integrate
 from solver.adaptivity import PIController, ScalarErrorControl, integrate_adaptive
@@ -39,8 +39,7 @@ def _publish(path: Path, data: Any) -> None:
 def _model(cpu: FourierLegendreMHD, backend: str) -> Any:
     if backend == 'cpu':
         return cpu
-    from solver_gpu.fourier_legendre import CudaFourierLegendreMHD
-    return CudaFourierLegendreMHD(cpu, graph=backend == 'graph')
+    return create_model(cpu, backend='cuda', graph=backend == 'graph')
 
 
 def _validate(run: Any) -> None:

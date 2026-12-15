@@ -1,1 +1,1 @@
-"""Optional GPU realizations of spatial models in solver."""
+"""Compatibility namespace. New code should import solver.<method>.cuda."""

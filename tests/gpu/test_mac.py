@@ -18,8 +18,6 @@ from tests.references.mac import forcing, initial_velocity
 def cuda_mac():
     if find_spec('cupy') is None:
         pytest.skip('CuPy CUDA extra is not installed')
-    if find_spec('solver_gpu') is None:
-        pytest.skip('Optional solver_gpu package is not installed')
     import cupy as cp
 
     try:
@@ -32,7 +30,7 @@ def cuda_mac():
     if count == 0:
         pytest.skip('No visible CUDA device')
 
-    from solver_gpu.mac import CudaMAC
+    from solver.mac.cuda import CudaMAC
 
     return CudaMAC
 
@@ -49,14 +47,16 @@ def assert_state_close(actual: State, expected: State) -> None:
 @pytest.mark.parametrize('fft_bytes', (None, 1024), ids=('whole-fft', 'slab-fft'))
 def test_fixed_sav_matches_sparse_direct_on_rectangular_grid(cuda_mac, monkeypatch, fft_bytes):
     if fft_bytes is not None:
-        from solver_gpu.mac import _transforms
+        from solver.mac.cuda import _transforms
 
         monkeypatch.setattr(_transforms, '_MAX_FFT_BYTES', fft_bytes)
     grid = MACGrid(14, 11, 1.3, .8)
     nu = .1
     load = forcing(grid, nu, .2, 0.)
     direct = MACNavierStokes(grid, nu, force=lambda _: load)
-    model = cuda_mac(grid, nu, force=load, device=0)
+    from solver.mac import create_model
+    model = create_model(grid, nu, backend='cuda', force=load, device=0)
+    assert isinstance(model, cuda_mac)
     initial = direct.state(.125, initial_velocity(grid, .2), r=.04)
     resident = model.upload_state(initial)
     assert_state_close(model.download_state(resident), initial)
@@ -172,7 +172,7 @@ def test_gradient_force_changes_pressure_but_not_velocity(cuda_mac):
 def test_host_history_evicts_old_frames_and_keeps_latest_stage_pressures(cuda_mac):
     import cupy as cp
 
-    from solver_gpu.mac import HostHistory
+    from solver.mac.cuda import HostHistory
 
     grid = MACGrid(10, 9, 1.3, .8)
     load = forcing(grid, .1, .2, 0.)

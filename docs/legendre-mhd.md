@@ -102,7 +102,7 @@ with TemporaryDirectory() as directory:
 
 ## H100 与 CUDA
 
-[设备模型](../solver_gpu/spectral/mhd.py)需要 Linux 上的 `gpu-fem` 环境，静壁和光滑顶盖都采用三阶 SDIRK3-mr-ccSAV。初始投影由 CPU 完成。下例沿用上面的 `m` 和 `initial`。时变体力回调须返回打包的 FP64 弱载荷。磁场双右端的变换、精化和原方程残差使用 CUDA Graph，换步长时原位更新对角逆、边界 Cholesky 因子与移位系数。两场系数和压力留在设备上。
+[设备模型](../solver/spectral/cuda/mhd.py)需要 Linux 上的 `gpu-fem` 环境，静壁和光滑顶盖都采用三阶 SDIRK3-mr-ccSAV。初始投影由 CPU 完成。下例沿用上面的 `m` 和 `initial`。时变体力回调须返回打包的 FP64 弱载荷。磁场双右端的变换、精化和原方程残差使用 CUDA Graph，换步长时原位更新对角逆、边界 Cholesky 因子与移位系数。两场系数和压力留在设备上。
 
 磁势的质量作用等于同一基下的标量 Dirichlet 刚度作用，设备端复用带状核。
 双列响应和组合阶段各用一张独立的检查图，分别核对两场的全部散度系数和求积点值。
@@ -113,7 +113,7 @@ with TemporaryDirectory() as directory:
 计时与误差见[阶段优化验证](validation.md#legendre-stage)。
 
 ```python
-from solver_gpu.spectral import CudaLegendreMHD
+from solver.spectral.cuda import CudaLegendreMHD
 
 gpu = CudaLegendreMHD(m.space, m.nu, m.eta, linear_solver="woodbury")
 try:
@@ -189,7 +189,7 @@ $$
 <a id="h100-lid"></a>
 ## H100 顶盖实验与分辨率检验
 
-[CUDA 顶盖模型](../solver_gpu/spectral/mhd_lid.py)使用相同的光滑提升、总场与提升功公式。
+[CUDA 顶盖模型](../solver/spectral/cuda/mhd_lid.py)使用相同的光滑提升、总场与提升功公式。
 设模时计算并上传固定提升场和黏性载荷。三阶 SDIRK3-mr-ccSAV 的每个阶段在设备上计算
 非线性、提升功、标量校正与原方程残差。时变载荷回调返回外加弱载荷，模型负责扣除提升的黏性项。
 若已在 CPU 构造初态，可用 `gpu.upload_state(initial)`，两端须使用相同的区域、基函数、顶盖及外场。
@@ -201,7 +201,7 @@ import numpy as np
 from solver.integrate import integrate
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 from solver.spectral.assembly import Space
-from solver_gpu.spectral import CudaLegendreMHDLid
+from solver.spectral.cuda import CudaLegendreMHDLid
 
 gpu = CudaLegendreMHDLid(Space(128), nu=1/10000, eta=1/100, vertical_field=.1,
                          linear_solver="woodbury")

@@ -28,16 +28,22 @@
    [\_solve_device](../solver/schemes/sdirk3_mrsav.py)，两条路径共用时间系数和标量校正规则。
    [DeviceStage](../solver/schemes/device_stage.py) 定义各 CUDA 模型必须提供的操作。
 3. 以逐点无散 Legendre 为例，CPU 的 [SolenoidalStokes](../solver/spectral/solenoidal.py)
-   和 CUDA 的 [CurlStokes](../solver_gpu/spectral/_solenoidal.py) 选择直接法或低秩法。
+   和 CUDA 的 [CurlStokes](../solver/spectral/cuda/_solenoidal.py) 选择直接法或低秩法。
    [数学说明](solenoidal.md#woodbury) 对应一维特征基、边界系统和一次线性残差校正。
-   检查原方程后，设备端仅回传[阶段摘要](../solver_gpu/_stage_summary.py)。
+   检查原方程后，设备端仅回传[阶段摘要](../solver/cuda/stage_summary.py)。
 4. 跟踪拒步用 `on_attempt`，保存可续算节点用 `on_advance`。
    [MAC 示例](../tools/mac_restart.py) 在接受回调中写块，
    [离线报告](../tools/mac_restart_report.py) 独立核对时间序列和检查点。
 
-求解器不导入运行记录、研究入口或报告。CUDA 后端可复用 CPU 数值代码，反向依赖由
+求解器不导入运行记录、研究入口或报告。`solver/cuda/` 与各空间方法下的 `cuda/` 属于可选设备代码，
+仅 CUDA 运行将它们计入源码指纹。CUDA 后端可复用 CPU 数值代码，反向依赖由
 [导入检查](../tests/checks/test_solver_dependencies.py) 拦截。该检查覆盖普通 Python
 导入语句，动态加载和设备执行仍由集成测试验证。
+
+五类空间方法各自导出 `create_model`。只有各方法的 `factory.py` 负责在选定 CUDA 后
+加载本方法的设备类，数值模块不负责选择设备。构造器返回原生模型，显式上传、下载和
+释放资源的约定不变。历史公开导入由 `solver_gpu` 转发，那里没有数值实现。
+具体边界见 [ADR 0005](adr/0005-cuda-ownership.md)。只读后处理仅导入 MAC 网格时不会加载工厂。
 
 ## 时间推进、状态与线性求解
 
@@ -54,10 +60,10 @@
 
 1. [TearingModel](../solver/fourier_legendre/tearing.py) 负责静壁、零驱动、初始磁势投影和物理量换算。
    半高 $h=4$。内部坐标为 $(x/h,y/h)$，速度和磁场乘 $h$，时间和磁势不变。
-   [CUDA 模型](../solver_gpu/fourier_legendre/model.py) 复用 CPU 的系数和基。
+   [CUDA 模型](../solver/fourier_legendre/cuda/model.py) 复用 CPU 的系数和基。
 2. 通道共用的 [Modes.build](../solver/fourier_legendre/modes.py) 在法向模态数 $n<128$ 时整块分解，
    $n\ge 128$ 时分别白化奇偶两块，按扩散特征值合并，保留两支和平均模态。
-   [CUDA 图](../solver_gpu/fourier_legendre/_diagonal.py) 的同一模态多列右端共用变换表，逐列检查完整散度。
+   [CUDA 图](../solver/fourier_legendre/cuda/_diagonal.py) 的同一模态多列右端共用变换表，逐列检查完整散度。
    高阶法向分量在 Shen 差基中合成和求导，普通 Legendre 势系数仍用于离网求值与帧归档。
    两种表都计入续算基指纹。更换基后从初值重新计算。
 3. [运行入口](../tools/tearing.py) 管理步长、HDF5 分块和清单。[检查点](../run_support/tearing.py)
@@ -75,20 +81,20 @@
 | 时间格式、阶段和标量校正 | [schemes](../solver/schemes/registry.py)、[Model 协议](../solver/model.py)、[数值说明](numerics.md) | 六种格式共用空间模型接口，不在格式中复制 FEM/MAC 专属公式 |
 | 动量表示或 FEM 对流/SAV 功 | [共同动量 adapter](../solver/momentum.py)、[FEM 弱载荷 adapter](../solver/fem/momentum.py)、[FEM 章节](architecture-spatial.md#fem-物理装配与表示转换) | 物理装配和表示转换分别维护。完整残差与约束检查保留 |
 | MAC 移位 Stokes 后端与线程配置 | [MACOperators](../solver/mac/operators.py)、[TensorStokes](../solver/mac/tensor_stokes.py)、[数值说明](numerics.md#空间算子与-stokes-求解) | 稀疏直接仍是模型默认。预条件与线程不改变真实 Schur 算子或完整约束 |
-| CUDA 驻留 MAC | [CudaMAC](../solver_gpu/mac/model.py)、[ADR 0003](adr/0003-gpu-resident-mac.md) | 可选 CUDA 依赖、显式全场传输、仅三阶 SAV 设备接口。不改变 CPU 默认路径 |
-| CUDA 驻留 Legendre | [CudaSpectral](../solver_gpu/spectral/model.py)、[谱离散](spectral.md#cuda-legendre) | 复用 CPU 基、求积和时间格式。保留压力规范、完整弱方程及物理散度 |
-| Legendre 逐点无散 | [CPU 模型](../solver/spectral/solenoidal_model.py)、[CUDA 解算](../solver_gpu/spectral/_solenoidal.py)、[接口](solenoidal.md) | 独立旋度空间，完整散度系数，恢复压力后检查原动量方程 |
+| CUDA 驻留 MAC | [CudaMAC](../solver/mac/cuda/model.py)、[ADR 0003](adr/0003-gpu-resident-mac.md) | 可选 CUDA 依赖、显式全场传输、仅三阶 SAV 设备接口。不改变 CPU 默认路径 |
+| CUDA 驻留 Legendre | [CudaSpectral](../solver/spectral/cuda/model.py)、[谱离散](spectral.md#cuda-legendre) | 复用 CPU 基、求积和时间格式。保留压力规范、完整弱方程及物理散度 |
+| Legendre 逐点无散 | [CPU 模型](../solver/spectral/solenoidal_model.py)、[CUDA 解算](../solver/spectral/cuda/_solenoidal.py)、[接口](solenoidal.md) | 独立旋度空间，完整散度系数，恢复压力后检查原动量方程 |
 | 矩形双强无散 MHD | [CPU 模型](../solver/spectral/mhd.py)、[磁场解算](../solver/spectral/magnetic.py)、[接口](legendre-mhd.md) | 速度与磁势按 [x,y] 存储，共用求积与弱载荷，联合能量控制两场误差 |
-| 双强无散通道 MHD | [CPU 模型](../solver/fourier_legendre/model.py)、[CUDA 模型](../solver_gpu/fourier_legendre/model.py)、[方法](fourier-legendre-mhd.md) | 流向周期，法向 Legendre。平均流独立，两场共用能量坐标和分模态缩放 |
+| 双强无散通道 MHD | [CPU 模型](../solver/fourier_legendre/model.py)、[CUDA 模型](../solver/fourier_legendre/cuda/model.py)、[方法](fourier-legendre-mhd.md) | 流向周期，法向 Legendre。平均流独立，两场共用能量坐标和分模态缩放 |
 | 通道 MHD 实验 | [对照](../tools/compare_channel_mhd.py)、[计时和 PI](../tools/fourier_legendre.py)、[启动](../tools/channel_flux.py)、[扫描](../tools/channel_branch.py) | 显式运行编号。只读[启动报告](../tools/report_channel_flux.py)和[分支报告](../tools/report_channel_branch.py)检查来源、时间和校验和 |
-| 光滑顶盖 MHD | [CPU 提升模型](../solver/spectral/mhd_lid.py)、[CUDA 提升模型](../solver_gpu/spectral/mhd_lid.py) | 共享总场与提升功表达式。保存齐次速度与磁势，实验室系零切向电场。固定黏性项进入阶段载荷，SAV 校正与残差均计入提升功 |
+| 光滑顶盖 MHD | [CPU 提升模型](../solver/spectral/mhd_lid.py)、[CUDA 提升模型](../solver/spectral/cuda/mhd_lid.py) | 共享总场与提升功表达式。保存齐次速度与磁势，实验室系零切向电场。固定黏性项进入阶段载荷，SAV 校正与残差均计入提升功 |
 | 顶盖 MHD 加密实验 | [计算](../tools/legendre_mhd_lid.py)、[只读重构](../postprocess/legendre_mhd_lid.py)、[绘图](../postprocess/legendre_mhd_lid_plot.py)、[报告](../tools/report_legendre_mhd_lid.py) | 独立运行编号和来源，按步记录能量及残差，显式选择同阶段同源运行，以总场正交系数比较共同时刻。末段状态仅供核验 |
-| CUDA 矩形 MHD | [设备模型](../solver_gpu/spectral/mhd.py)、[磁场块](../solver_gpu/spectral/_magnetic.py)、[阶段操作](../solver_gpu/spectral/_mhd_stage.py) | 共享三阶 SAV，磁场双列图重放与移位原位更新，使用 gpu-fem 环境 |
+| CUDA 矩形 MHD | [设备模型](../solver/spectral/cuda/mhd.py)、[磁场块](../solver/spectral/cuda/_magnetic.py)、[阶段操作](../solver/spectral/cuda/_mhd_stage.py) | 共享三阶 SAV，磁场双列图重放与移位原位更新，使用 gpu-fem 环境 |
 | 矩形 MHD 断点 | [运行层](../run_support/legendre_mhd_checkpoint.py) | 独立 HDF5 格式，静壁 CPU 自然接受节点，三张系数表、标量与完整控制器历史 |
-| 双周期无散 Fourier | [横向基](../solver/fourier/solenoidal.py)、[NS](../solver/fourier/model.py)、[MHD](../solver/fourier/mhd.py)、[CUDA](../solver_gpu/fourier/model.py) | 每场单复系数，零模保留两个均值。NS 保留压力，MHD 检查两场散度 |
+| 双周期无散 Fourier | [横向基](../solver/fourier/solenoidal.py)、[NS](../solver/fourier/model.py)、[MHD](../solver/fourier/mhd.py)、[CUDA](../solver/fourier/cuda/model.py) | 每场单复系数，零模保留两个均值。NS 保留压力，MHD 检查两场散度 |
 | 双周期固定步对照 | [计算](../tools/benchmark_fourier.py)、[只读报告](../tools/report_fourier.py)、[验证](validation.md#fourier-single) | 显式配对旧、新运行编号。先检查工况、来源、物理场、节点和阶段，再比较计时与内存 |
 | 强无散对流对照 | [计算](../tools/benchmark_spectral_flux.py)、[只读报告](../tools/report_spectral_flux.py)、[验证](validation.md#spectral-flux) | 分开计时单次非线性与含诊断的完整步，核对初值、载荷、提升功、物理场和阶段压力 |
-| CUDA 驻留 FEM | [CudaFEM](../solver_gpu/fem/model.py)、[使用与边界](fem.md#cuda-fem) | CPU 建立空间和稀疏图，GPU 处理求积、双右端 Stokes 及原方程检查 |
+| CUDA 驻留 FEM | [CudaFEM](../solver/fem/cuda/model.py)、[使用与边界](fem.md#cuda-fem) | CPU 建立空间和稀疏图，GPU 处理求积、双右端 Stokes 及原方程检查 |
 | I/PI 配置与序列化 | [公共控制器](../solver/adaptivity/__init__.py)。`experiments/controllers.py` 负责转换本地配置 | 实验默认值与启用策略留在本地实验配置中 |
 | 运行身份、保存、复用、完成状态 | [run_support/records.py](../run_support/records.py)、[source.py](../run_support/source.py)、[记录章节](architecture-records.md) | 显式来源范围。旧可选键、失败前缀、专属表示校验保留 |
 | 网格、布局、压力标签、读取重建 | 各实验 `records.py` / `representation.py` / `reconstruct.py` | 读取实际保存网格。区分阶段乘子与瞬时半离散压力 |

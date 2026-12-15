@@ -142,7 +142,7 @@ perturbation field and pressure is absent. Adaptive SDIRK2/3-mr-ccSAV with I/PI
 is verified on a fixed-grid short-time case for both field-only and joint
 scalar-defect control. Persistence and long-run statistics are outside scope.
 
-The optional `solver_gpu.mac.CudaMAC` is an execution of the same homogeneous
+The optional `solver.mac.cuda.CudaMAC` is an execution of the same homogeneous
 no-slip rectangular MAC model, not a new space or time scheme. Its initial
 qualification is single-device CUDA FP64, constant face force, shared
 `SDIRK3MRSAV` with fixed/prescribed steps or joint I adaptivity, and explicit

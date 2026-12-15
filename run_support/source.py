@@ -56,7 +56,12 @@ def source_files(*, root: Path = PROJECT,
     return _collect_files(root.resolve(), (*ENVIRONMENT_FILES, *CORE_SOURCE_DIRS, *task_paths))
 
 
-def _collect_files(root: Path, names: Sequence[str | Path]) -> tuple[Path, ...]:
+def is_cuda_source(path: str) -> bool:
+    """Recognize both the original package and the shared or method-local CUDA trees."""
+    return path.startswith('solver_gpu/') or (path.startswith('solver/') and '/cuda/' in path)
+
+
+def _collect_files(root: Path, names: Sequence[str | Path], *, cuda: bool = False) -> tuple[Path, ...]:
     files: set[Path] = set()
     for name in names:
         path = _source_path(root, root/name)
@@ -73,6 +78,8 @@ def _collect_files(root: Path, names: Sequence[str | Path]) -> tuple[Path, ...]:
                     # rglob does not descend into directory symlinks: inspect
                     # them explicitly rather than silently dropping code.
                     _source_path(root, entry)
+                if path == root/'solver' and not cuda and is_cuda_source(entry.relative_to(root).as_posix()):
+                    continue
                 if entry.suffix == '.py':
                     candidates.append(entry)
             if not candidates:
@@ -96,7 +103,8 @@ def legacy_source_files(root: Path = PROJECT) -> tuple[Path, ...]:
     """
     files = [root/name for name in ENVIRONMENT_FILES]
     for directory in LEGACY_SOURCE_DIRS:
-        files.extend(sorted((root/directory).rglob('*.py')))
+        files.extend(p for p in sorted((root/directory).rglob('*.py'))
+                     if not is_cuda_source(p.relative_to(root).as_posix()))
     return tuple(files)
 
 
@@ -175,16 +183,14 @@ def benchmark_provenance(entry: Path, *, cuda: bool) -> dict[str, Any]:
     for origin in (tool_root, PROJECT):
         if origin != root and (root.name != 'src' or origin.parent != root.parent):
             raise ValueError(f'Unexpected benchmark package root: {origin}')
-    packages = ['solver']
     if cuda:
-        import solver_gpu
-        if Path(solver_gpu.__file__).resolve().parents[1] != root:
+        import solver.cuda
+        if Path(solver.cuda.__file__).resolve().parents[2] != root:
             raise ValueError('CUDA and CPU solvers must use the same checkout')
-        packages.append('solver_gpu')
     files: dict[str, Path] = {}
-    for origin, names in ((root, (*ENVIRONMENT_FILES, *packages)), (PROJECT, ('run_support',)),
+    for origin, names in ((root, (*ENVIRONMENT_FILES, 'solver')), (PROJECT, ('run_support',)),
                           (tool_root, ('tools/__init__.py', f'tools/{entry.name}'))):
-        for path in _collect_files(origin, names):
+        for path in _collect_files(origin, names, cuda=cuda):
             files[path.relative_to(origin).as_posix()] = path
     source = _provenance(files)
     if cuda:

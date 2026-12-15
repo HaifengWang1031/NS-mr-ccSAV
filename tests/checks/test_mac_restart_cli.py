@@ -106,7 +106,7 @@ def test_restart_matches_uninterrupted_and_protects_committed_blocks(tmp_path: P
     for name in ('uv.lock', 'pyproject.toml', 'tools/mac_restart.py', 'run_support/mac_checkpoint.py'):
         assert source['source_files'][name] == sha256((PROJECT/name).read_bytes()).hexdigest()
     assert 'tools/mac_restart_report.py' not in source['source_files']
-    assert not any(k.startswith('solver_gpu/') for k in source['source_files'])
+    assert not any(k.startswith('solver_gpu/') or '/cuda/' in k for k in source['source_files'])
     assert summary['analysis_sha256'] == sha256((PROJECT/'tools/mac_restart_report.py').read_bytes()).hexdigest()
     assert summary['comparison']['passed']
     assert summary['rejection_reasons'] == {'error_exceeded': pi.attempted_steps - pi.accepted_steps}

@@ -14,7 +14,7 @@ from solver.spectral.model import SpectralModel
 
 @pytest.fixture(scope='module')
 def cuda():
-    if find_spec('cupy') is None or find_spec('solver_gpu') is None:
+    if find_spec('cupy') is None:
         pytest.skip('optional CUDA backend is not installed')
     import cupy as cp
 
@@ -26,7 +26,7 @@ def cuda():
         raise
     if not count:
         pytest.skip('No visible CUDA device')
-    from solver_gpu.spectral import CudaSpectral
+    from solver.spectral.cuda import CudaSpectral
 
     return cp, CudaSpectral
 

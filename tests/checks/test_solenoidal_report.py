@@ -81,7 +81,8 @@ def test_report_uses_warmed_steps_and_whole_pi_time_without_writing_runs():
     assert (root/'index.html').read_text() == page and before == {p: p.read_bytes() for p in before}
 
 
-def test_cuda_provenance_compares_driver_runtime_and_libraries_across_jobs():
+@pytest.mark.parametrize('package', ['solver_gpu', 'solver/cuda'])
+def test_cuda_provenance_compares_driver_runtime_and_libraries_across_jobs(package):
     ids = _group(pi=True)
     for index, name in enumerate(ids):
         path = Path('runs/solenoidal') / name / 'record.json'
@@ -91,7 +92,7 @@ def test_cuda_provenance_compares_driver_runtime_and_libraries_across_jobs():
         cuda = dict(gpu='H100', cupy='14', mps='25', driver=13000, runtime=12090,
                     packages={'nvidia-cusolver-cu12': '11.7.5.82'})
         files = ('uv.lock', 'pyproject.toml', '.python-version', 'tools/benchmark_solenoidal.py',
-                 'run_support/source.py', 'solver/__init__.py', 'solver_gpu/__init__.py')
+                 'run_support/source.py', 'solver/__init__.py', f'{package}/__init__.py')
         r['source_sha256'] = source_fingerprint(dict.fromkeys(files, 'b'*64))
         r['provenance'] = dict(source_schema=2, code_sha256=r['source_sha256'], job_id=str(index),
                                source_files=dict.fromkeys(files, 'b'*64), cuda=cuda)

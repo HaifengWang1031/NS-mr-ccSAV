@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from functools import partial
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ from solver.adaptivity import PIController, ScalarErrorControl, integrate_adapti
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 from solver.spectral.assembly import Array, Space
 from solver.spectral.mass import TensorMass
-from solver.spectral.model import SpectralModel
+from solver.spectral import create_model
 from solver.spectral.solenoidal_model import SolenoidalModel
 
 
@@ -100,27 +101,30 @@ class _Benchmark:
         self.scheme = SDIRK3MRSAV()
         initial, basis = _initial_and_force(self.space, args.nu, args.projection)
         self.cp: Any = None
-        factory: Any
         if args.device == 'cuda':
             import cupy as cp
-            from solver_gpu.spectral import CudaSolenoidalSpectral, CudaSpectral
+            import_module('solver.spectral.cuda')  # Exclude lazy imports from setup time.
             self.cp = cp
             forces = cp.asarray(basis)
-            factory = CudaSolenoidalSpectral if args.method == 'strong' else CudaSpectral
         else:
+            import_module('solver.spectral.model')
+            import_module('solver.spectral.mhd_lid')
             forces = basis
-            factory = SolenoidalModel if args.method == 'strong' else SpectralModel
 
         force = partial(_force, forces)
         options = dict(linear_solver=args.linear_solver) if args.method == 'strong' else {}
         self.sync()
         start = perf_counter()
-        self.model = factory(self.space, args.nu, force=force, **options)
-        self.initial = self.model.upload_state(initial) if self.cp else initial
+        self.model: Any = create_model(self.space, args.nu, force=force, backend=args.device,
+                                       equation='solenoidal' if args.method == 'strong' else 'ns', **options)
+        self.initial = self._initial_state(initial)
         self.sync()
         self.setup = perf_counter()-start
         self.history: list[dict[str, float]] = []
         self.maxima = {k: 0. for k in ('divergence_inf', 'continuity_residual', 'residual', 'scalar_residual')}
+
+    def _initial_state(self, state: State) -> Any:
+        return self.model.upload_state(state) if self.cp else state
 
     def sync(self) -> None:
         if self.cp:

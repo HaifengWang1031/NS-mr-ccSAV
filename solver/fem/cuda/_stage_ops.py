@@ -1,6 +1,8 @@
 """Weak FEM loads for the shared device SDIRK3-mr-ccSAV stage loop."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import cupy as cp
@@ -15,9 +17,10 @@ from solver.schemes.device_stage import (
     WeightedTerm,
 )
 
-from .._stage_arrays import combine, correct, dot
-from .._stage_summary import PendingStage, StageSummary, download_stage_records
-from .._state import DeviceState
+from solver.cuda.stage_arrays import combine, correct, dot
+from solver.cuda.stage_summary import PendingStage, StageSummary, download_stage_records
+from solver.cuda.state import DeviceState
+from solver.cuda.streams import solver_stream
 
 if TYPE_CHECKING:
     from .model import CudaFEM
@@ -26,11 +29,18 @@ if TYPE_CHECKING:
 class StageOps:
     def __init__(self, model: CudaFEM, state: DeviceState) -> None:
         self._model = model
-        self.context = model._device
+        self.context = self._trial_context()
         self.scalar = state.scalar
         force_at = model._force_at
         self.forcing = (StageForcing(model._force) if force_at is None else
                         StageForcing(sample=lambda t, _: model._force_load(force_at(t))))
+
+    @contextmanager
+    def _trial_context(self) -> Iterator[None]:
+        # The mass factor is created during setup. Both Stokes and mass solves
+        # must keep that same stream through every stage, including retries.
+        with self._model._device, solver_stream(self._model._solver_stream):
+            yield
 
     def nonlinear(self, velocity: cp.ndarray) -> tuple[cp.ndarray, float]:
         return self._model._quadrature.convection_load(velocity), 0.

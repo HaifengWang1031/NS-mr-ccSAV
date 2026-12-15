@@ -13,7 +13,7 @@ from solver.spectral.mhd import LegendreMHD
 
 @pytest.fixture(scope='module')
 def cuda_modules():
-    for package in ('cupy', 'nvmath', 'solver_gpu'):
+    for package in ('cupy', 'nvmath'):
         if find_spec(package) is None:
             pytest.skip(f'Optional gpu-fem dependency {package} is not installed')
     import cupy as cp
@@ -26,7 +26,7 @@ def cuda_modules():
         raise
     if not count:
         pytest.skip('No visible CUDA device')
-    from solver_gpu.spectral import CudaLegendreMHD
+    from solver.spectral.cuda import CudaLegendreMHD
 
     return cp, CudaLegendreMHD
 

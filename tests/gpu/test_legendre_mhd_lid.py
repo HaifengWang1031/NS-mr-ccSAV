@@ -12,7 +12,7 @@ from tests.gpu.test_legendre_mhd import _check_state, cuda_modules
 
 @pytest.fixture(params=['direct', 'woodbury'])
 def cuda(cuda_modules, request):
-    from solver_gpu.spectral import CudaLegendreMHDLid
+    from solver.spectral.cuda import CudaLegendreMHDLid
 
     def create(cpu, **kwargs):
         gpu = CudaLegendreMHDLid(cpu.space, cpu.nu, cpu.eta, vertical_field=cpu.vertical_field,

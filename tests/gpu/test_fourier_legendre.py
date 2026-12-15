@@ -10,7 +10,7 @@ from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 
 @pytest.fixture(scope='module')
 def cuda_modules():
-    for package in ('cupy', 'nvmath', 'solver_gpu'):
+    for package in ('cupy', 'nvmath'):
         if find_spec(package) is None:
             pytest.skip(f'Optional CUDA dependency {package} is not installed')
     import cupy as cp
@@ -23,7 +23,7 @@ def cuda_modules():
         raise
     if not count:
         pytest.skip('No visible CUDA device')
-    from solver_gpu.fourier_legendre import CudaFourierLegendreMHD
+    from solver.fourier_legendre.cuda import CudaFourierLegendreMHD
 
     return cp, CudaFourierLegendreMHD
 

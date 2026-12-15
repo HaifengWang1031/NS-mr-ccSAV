@@ -4,9 +4,9 @@
 
 ## 核心检出与完整本地工作区
 
-Git 跟踪 `solver/`、`solver_gpu/`、`run_support/`、`postprocess/`、公共工具、文档、核心和
-可选 CUDA 测试、测试参照、`tests/checks/` 与 CI。另有 `experiments/`、`tests/tasks/`、
-五个计算工具和五份研究资料仅保留在本机原路径。公共接口必须能在缺少这些文件时独立使用。
+Git 跟踪 `solver/`、旧导入兼容包 `solver_gpu/`、`run_support/`、`postprocess/`、公共工具、文档、核心和
+可选 CUDA 测试、测试参照、`tests/checks/` 与 CI。完整研究工作区另有 `experiments/`、`tests/tasks/`、
+专用计算工具和研究资料。公共接口必须能在缺少这些文件时独立使用。
 [本地研究](architecture-local.md)说明专属模块的职责，[保留范围](core-localization-plan.md)列出备份清单。
 
 | 要验证什么 | 在仓库根目录执行 |
@@ -14,6 +14,8 @@ Git 跟踪 `solver/`、`solver_gpu/`、`run_support/`、`postprocess/`、公共�
 | 类型标注与默认公共接口 | `python -m mypy` |
 | 当前工作区所有可发现测试及跳过原因 | `python -m pytest -q -ra` |
 | 去掉研究任务和工具后独立执行核心测试 | `python -m tests.core_distribution` |
+| CPU 环境验证公开入口、旧导入和源码清单 | `python -m pytest -q tests/checks/test_model_factories.py tests/checks/test_cuda_imports.py tests/checks/test_source_layout.py` |
+| 完整单卡环境逐项核查 CUDA 后端，确认没有跳过 | `python -m pytest -q -ra tests/gpu` |
 | 额外检验本地实验和工具的类型 | `python -m mypy --explicit-package-bases solver solver_gpu run_support postprocess experiments tools tests/references` |
 
 使用锁定依赖的解释器。默认类型检查的文件范围见 [pyproject.toml](../pyproject.toml)。

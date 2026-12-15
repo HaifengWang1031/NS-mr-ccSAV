@@ -115,7 +115,7 @@ def _new_record(args: argparse.Namespace, scheme: SDIRK3MRSAV, steps: list[float
 
 def benchmark(args: argparse.Namespace) -> dict[str, Any]:
     import cupy as cp
-    from solver_gpu.fem import CudaFEM
+    from solver.fem.cuda import CudaFEM
 
     device = cp.cuda.Device(args.device)
     device.use()

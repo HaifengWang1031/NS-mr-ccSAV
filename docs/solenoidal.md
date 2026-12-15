@@ -211,7 +211,7 @@ $O(n^3)$，存储量为 $O(n^2)$。变步长仍有边界矩阵更新成本。
 使用已安装环境的 Python，按前面示例生成 `space`、`state` 和 `scheme`。
 
 ```python
-from solver_gpu.spectral import CudaSolenoidalSpectral
+from solver.spectral.cuda import CudaSolenoidalSpectral
 
 gpu = CudaSolenoidalSpectral(space, nu=.01)
 try:

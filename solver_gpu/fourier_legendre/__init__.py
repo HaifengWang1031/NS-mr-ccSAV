@@ -1,4 +1,4 @@
-"""Optional CUDA realization of periodic Fourier–Legendre channels."""
-from .model import CudaFourierLegendreMHD
+"""Compatibility imports for solver.fourier_legendre.cuda."""
+from solver.fourier_legendre.cuda import CudaFourierLegendreMHD
 
 __all__ = ['CudaFourierLegendreMHD']

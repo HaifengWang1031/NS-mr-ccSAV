@@ -24,7 +24,7 @@ def test_two_methods_run_the_same_forced_vortex(tmp_path, monkeypatch):
         source = record['provenance']
         assert source['code_sha256'] == record['source_sha256']
         assert {'uv.lock', 'pyproject.toml', 'tools/benchmark_solenoidal.py'} <= source['source_files'].keys()
-        assert not any(path.startswith('solver_gpu/') for path in source['source_files'])
+        assert not any(path.startswith('solver_gpu/') or '/cuda/' in path for path in source['source_files'])
         assert [s['step'] for s in record['samples']] == [1, 2, 4, 6]
         assert abs(record['samples'][-1]['t']-.06) < 1e-14
         assert record['samples'][-1]['velocity_l2_error'] < 1e-6

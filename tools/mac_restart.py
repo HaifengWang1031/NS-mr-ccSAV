@@ -32,13 +32,14 @@ from solver.adaptivity import (
     ScalarErrorControl,
     integrate_adaptive,
 )
+from solver.mac import create_model
 from solver.mac.grid import MACGrid
 from solver.mac.wall_stokes import WallReducedStokes
 from solver.mac_ns import MACNavierStokes
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 
 if TYPE_CHECKING:
-    from solver_gpu.mac import CudaMAC
+    from solver.mac.cuda import CudaMAC
 
 NU = 0.01
 GAMMA = 1.0
@@ -74,10 +75,8 @@ def setup(n: int, device: str) -> _Cavity:
     if device == 'cuda':
         import cupy as cp
 
-        from solver_gpu.mac import CudaMAC
-
-        return _Cavity(CudaMAC(grid, NU), cp, config)
-    return _Cavity(MACNavierStokes(grid, NU, backend=WallReducedStokes(grid)), np, config)
+        return _Cavity(create_model(grid, NU, backend='cuda'), cp, config)
+    return _Cavity(create_model(grid, NU, stokes_backend=WallReducedStokes(grid)), np, config)
 
 
 def initial_state(model: MACNavierStokes | CudaMAC, xp: ModuleType) -> Any:

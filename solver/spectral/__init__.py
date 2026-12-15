@@ -8,3 +8,7 @@ nothing here depends on the MAC discretisation.
 This package must be importable without matplotlib, h5py or numba; only numpy, scipy and
 sympy (tests) are used.
 """
+
+from .factory import create_model
+
+__all__ = ['create_model']

@@ -3,8 +3,8 @@ import numpy as np
 import pytest
 
 from solver.column_checks import ColumnChecks
-from solver_gpu._stage_summary import StageSummary, checked_stage_records
-from solver_gpu.spectral._layout import MHDPair, StageFields, StokesBatch
+from solver.cuda.stage_summary import StageSummary, checked_stage_records
+from solver.spectral.cuda._layout import MHDPair, StageFields, StokesBatch
 
 
 def test_stage_records_keep_pressure_on_device_and_separate_the_two_constraints():

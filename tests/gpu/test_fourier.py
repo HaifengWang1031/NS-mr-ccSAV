@@ -14,7 +14,7 @@ from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 
 @pytest.fixture(scope='module')
 def cuda():
-    if find_spec('cupy') is None or find_spec('solver_gpu') is None:
+    if find_spec('cupy') is None:
         pytest.skip('optional CUDA backend is not installed')
     import cupy as cp
 
@@ -26,7 +26,7 @@ def cuda():
         raise
     if not n:
         pytest.skip('No visible CUDA device')
-    from solver_gpu.fourier import CudaForcedFourierMHD, CudaFourier, CudaFourierMHD
+    from solver.fourier.cuda import CudaForcedFourierMHD, CudaFourier, CudaFourierMHD
 
     return cp, CudaFourier, CudaFourierMHD, CudaForcedFourierMHD
 
@@ -106,7 +106,7 @@ def test_ns_transverse_flux_matches_cartesian_rotation(cuda, nx, ny):
 
 def test_mhd_analytic_flux_and_full_response_check(cuda, monkeypatch):
     cp, _, CudaFourierMHD, _ = cuda
-    from solver_gpu.fourier import _stage_ops
+    from solver.fourier.cuda import _stage_ops
 
     monkeypatch.setattr(_stage_ops, '_MHD_STAGE_POINTS', 0)
     s = FourierSpace(20, 19)
@@ -147,7 +147,7 @@ def test_mhd_analytic_flux_and_full_response_check(cuda, monkeypatch):
 @pytest.mark.parametrize('nx,ny', [(21, 19), (22, 20)])
 def test_tiled_mhd_keeps_dealiased_flux_on_rectangular_grids(cuda, monkeypatch, nx, ny):
     cp, _, CudaFourierMHD, _ = cuda
-    from solver_gpu.fourier import _nonlinear
+    from solver.fourier.cuda import _nonlinear
 
     # Exercise both parities, a short final slab, and modes near the strict cutoff.
     monkeypatch.setattr(_nonlinear, '_MHD_TILE_POINTS', 0)
@@ -166,7 +166,7 @@ def test_tiled_mhd_keeps_dealiased_flux_on_rectangular_grids(cuda, monkeypatch, 
 @pytest.mark.parametrize('kind', ['ns', 'mhd', 'forced'])
 def test_shared_adaptive_stages_against_cpu(cuda, kind, monkeypatch):
     cp, CudaFourier, CudaFourierMHD, CudaForcedFourierMHD = cuda
-    from solver_gpu.fourier import _stage_ops
+    from solver.fourier.cuda import _stage_ops
 
     monkeypatch.setattr(_stage_ops, '_MHD_STAGE_POINTS', 0)
     s = FourierSpace(20 if kind == 'ns' else 19, 17)
@@ -259,7 +259,7 @@ def _mhd_stage_grids():
 def test_mhd_stage_band_and_tiles_against_full_grid(cuda, monkeypatch, nx, ny):
     """Compare a resident step with the same grid and all history planes retained."""
     cp, _, CudaFourierMHD, _ = cuda
-    from solver_gpu.fourier import _nonlinear, _stage_ops
+    from solver.fourier.cuda import _nonlinear, _stage_ops
 
     space = FourierSpace(nx, ny)
     kx, ky = (nx-1)//3, (ny-1)//3

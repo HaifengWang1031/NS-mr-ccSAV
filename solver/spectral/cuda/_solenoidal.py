@@ -14,7 +14,8 @@ from solver.spectral.assembly import Space
 from solver.spectral.solenoidal import SolenoidalStokes
 from solver.spectral.solenoidal_pressure import PressureRecovery
 
-from .._stage_arrays import combine
+from solver.cuda.stage_arrays import combine
+from solver.cuda.streams import solver_stream
 from ._helmholtz import MassInverse
 from ._layout import StokesBatch
 from ._stokes import VelocityForms
@@ -94,20 +95,12 @@ class _ReducedSystem:
             raise RuntimeError('CUDA solenoidal Stokes solver was closed')
         # Reusing a cuDSS factor on a different nonblocking stream can return
         # stale solutions. Keep its matrix, RHS and entire solve on one stream.
-        caller = cp.cuda.get_current_stream()
         if self._stream is None:
-            self._stream = caller
+            self._stream = cp.cuda.get_current_stream()
         # Allocate on the caller so its pool owns the result through consumption.
         result = cp.empty_like(rhs, order='F')
-        if self._stream.ptr == caller.ptr:
+        with solver_stream(self._stream):
             self._solve_into(rhs, mass, viscosity, result)
-        else:
-            self._stream.wait_event(caller.record())
-            try:
-                with self._stream:
-                    self._solve_into(rhs, mass, viscosity, result)
-            finally:
-                caller.wait_event(self._stream.record())
         return result
 
     def _solve_into(self, rhs: cp.ndarray, mass: float, viscosity: float, result: cp.ndarray) -> None:

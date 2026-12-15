@@ -136,7 +136,8 @@ def _check_source(r: Row) -> None:
                and source['code_sha256'] == r['source_sha256'] == provenance.source_fingerprint(files)
                and {*provenance.ENVIRONMENT_FILES, 'tools/benchmark_solenoidal.py', 'run_support/source.py',
                     'solver/__init__.py'} <= files.keys()
-               and ('solver_gpu/__init__.py' in files) == (device == 'cuda')
+               and any(map(provenance.is_cuda_source, files)) == (device == 'cuda')
+               and (device != 'cuda' or bool({'solver_gpu/__init__.py', 'solver/cuda/__init__.py'} & files.keys()))
                and all(re.fullmatch('[a-f0-9]{64}', digest) for digest in files.values()), '计算来源无效')
         if device == 'cuda':
             cuda = source['cuda']

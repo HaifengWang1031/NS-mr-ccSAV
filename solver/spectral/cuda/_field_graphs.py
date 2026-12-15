@@ -6,8 +6,8 @@ from typing import Literal
 
 import cupy as cp
 
-from .._batch_blas import BatchBLAS
-from .._cuda_graph import GraphExecution
+from solver.cuda.blas import BatchBLAS
+from solver.cuda.graph import GraphExecution
 
 
 class FieldGraphs:

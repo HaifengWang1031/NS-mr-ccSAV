@@ -43,7 +43,7 @@ measured scope](fem-multigrid.md).
 
 ## CUDA FEM
 
-`solver_gpu.fem.CudaFEM` supports one CUDA device, FP64, affine `Space` or
+`solver.fem.cuda.CudaFEM` supports one CUDA device, FP64, affine `Space` or
 `MeshSpace` triangles with homogeneous no-slip conditions on **every** boundary,
 and `SDIRK3MRSAV` with fixed, prescribed or adaptive steps. It uses the shared
 time integrator and two frozen scalar corrections per stage. The CPU model
@@ -66,7 +66,7 @@ from contextlib import closing
 from solver.fem import FEMModel, Space
 from solver.integrate import integrate
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
-from solver_gpu.fem import CudaFEM
+from solver.fem.cuda import CudaFEM
 
 space = Space(48, 48)
 host = FEMModel(space, nu=.01)

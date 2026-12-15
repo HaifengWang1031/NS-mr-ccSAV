@@ -16,7 +16,7 @@ from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 
 @pytest.fixture(scope='module')
 def cuda_fem():
-    for package in ('cupy', 'nvmath', 'solver_gpu'):
+    for package in ('cupy', 'nvmath'):
         if find_spec(package) is None:
             pytest.skip(f'Optional FEM CUDA dependency {package} is not installed')
     import cupy as cp
@@ -29,7 +29,7 @@ def cuda_fem():
         raise
     if not count:
         pytest.skip('No visible CUDA device')
-    from solver_gpu.fem import CudaFEM
+    from solver.fem.cuda import CudaFEM
 
     return CudaFEM
 
@@ -42,7 +42,7 @@ def _stretched_space() -> MeshSpace:
 
 def test_p2_skew_load_and_divergence_against_scikit_fem(cuda_fem):
     import cupy as cp
-    from solver_gpu.fem._quadrature import DeviceQuadrature
+    from solver.fem.cuda._quadrature import DeviceQuadrature
 
     cpu = FEMModel(_stretched_space(), nu=.1)
     velocity = np.random.default_rng(251).normal(size=len(cpu.free_dofs))
@@ -88,6 +88,32 @@ def test_gradient_force_recovers_integral_zero_pressure(cuda_fem):
         np.testing.assert_allclose(pressure, weight*potential, atol=2e-8, rtol=0)
         np.testing.assert_allclose(-cpu.divergence.T @ pressure, weight*(cpu.mass @ load),
                                    atol=2e-10, rtol=0)
+
+
+def test_mass_and_stokes_factors_survive_caller_stream_changes(cuda_fem):
+    import cupy as cp
+
+    cpu = FEMModel(_stretched_space(), nu=.1, fem_load_mode='weak')
+    load = cpu.project(lambda x, y: (y*(1-y), 0.))
+    cpu.force = lambda t: load
+    initial = cpu.state(0., cpu.zero_velocity(), .2)
+    scheme = SDIRK3MRSAV()
+    from solver.fem import create_model
+    gpu = create_model(cpu.space, cpu.nu, backend='cuda', force=load)
+    assert isinstance(gpu, cuda_fem)
+    try:
+        resident = gpu.upload_state(initial)
+        ready = cp.cuda.get_current_stream().record()
+        a, b = cp.cuda.Stream(non_blocking=True), cp.cuda.Stream(non_blocking=True)
+        for stream, dt in ((a, .001), (b, .002), (a, .002)):
+            stream.wait_event(ready)
+            with stream:
+                result = scheme.step(gpu, resident, dt)
+                velocity = cpu.vector(gpu.download_state(result.state))
+            expected = scheme.step(cpu, initial, dt)
+            np.testing.assert_allclose(velocity, cpu.vector(expected.state), atol=2e-10, rtol=0.)
+    finally:
+        gpu.close()
 
 
 def _check_divergence(cpu: FEMModel, final: State, diagnostics: dict[str, float]) -> None:

@@ -15,14 +15,13 @@ import re
 import resource
 import sys
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 from run_support.source import benchmark_provenance, digest
 from solver.core import State
-from solver.fourier import FourierMHD, FourierModel, FourierSpace, MHDState
-from solver.fourier.forced_mhd import ForcedFourierMHD
+from solver.fourier import FourierSpace, MHDState, create_model
 from solver.integrate import Result, integrate
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 
@@ -32,7 +31,7 @@ PHYSICS = {'ns': dict(nu=.01), 'mhd': dict(nu=.01, eta=.02),
 GAMMA = 1.
 
 
-def _problem(n: int, case: str, gpu: bool) -> tuple[Any, Any]:
+def _problem(n: int, case: Literal['ns', 'mhd', 'forced'], gpu: bool) -> tuple[Any, Any]:
     s = FourierSpace(n, n)
     x, y = s.x[0, :], s.y[:, 0, None]
     u = .12+np.sin(y)+.3*np.cos(2*x+3*y)
@@ -49,19 +48,14 @@ def _problem(n: int, case: str, gpu: bool) -> tuple[Any, Any]:
             force[1, 1, 0, 2] = -.02j
             options['force'] = force
         else:
-            options['force'] = force[0] if gpu else lambda t: force[0]
+            options['force'] = force[0]
     initial: State = State(0., u, v)
     if case != 'ns':
         b = np.empty((2, n, n))
         b[0] = .1+np.sin(2*y)-.2*np.sin(3*x-y)
         b[1] = -.15+np.sin(x)-.6*np.sin(3*x-y)
         initial = MHDState(0., u, v, magnetic=b)
-    if gpu:
-        from solver_gpu.fourier import CudaForcedFourierMHD, CudaFourier, CudaFourierMHD
-        constructor: Any = dict(ns=CudaFourier, mhd=CudaFourierMHD, forced=CudaForcedFourierMHD)[case]
-    else:
-        constructor = dict(ns=FourierModel, mhd=FourierMHD, forced=ForcedFourierMHD)[case]
-    model = constructor(s, **options)
+    model: Any = create_model(s, backend='cuda' if gpu else 'cpu', equation=case, **options)
     return model, model.upload_state(initial) if gpu else initial
 
 

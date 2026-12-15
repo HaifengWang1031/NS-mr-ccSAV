@@ -15,8 +15,8 @@ from solver.schemes.device_stage import (
     WeightedTerm,
 )
 
-from .._stage_arrays import combine, correct, dot
-from .._stage_summary import PendingStage, StageSummary, download_stage_records
+from solver.cuda.stage_arrays import combine, correct, dot
+from solver.cuda.stage_summary import PendingStage, StageSummary, download_stage_records
 
 if TYPE_CHECKING:
     from .model import CudaMAC, _DeviceState

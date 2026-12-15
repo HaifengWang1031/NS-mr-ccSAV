@@ -12,8 +12,8 @@ from solver.fourier_legendre._compact_modes import CompactModes
 from solver.fourier_legendre.fields import Transforms
 from solver.fourier_legendre.modes import Diagonal
 
-from .._batch_blas import BatchBLAS
-from .._cuda_graph import GraphExecution
+from solver.cuda.blas import BatchBLAS
+from solver.cuda.graph import GraphExecution
 
 
 class DeviceDiagonal(Diagonal):

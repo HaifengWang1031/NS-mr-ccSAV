@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from functools import cache
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -27,11 +28,28 @@ class StageSummary[T](NamedTuple):
     solve_constraint: T
     continuity: T | None = None
 
-    def pack(self) -> cp.ndarray:
+    def pack(self: StageSummary[cp.ndarray]) -> cp.ndarray:
         import cupy as cp
 
         # MAC continuity equals physical divergence. Transfer it only once.
-        return cp.stack(self[:-1] if self.continuity is None else tuple(self))
+        values = self[:-1] if self.continuity is None else (*self[:-1], self.continuity)
+        if any(value.ndim != 0 for value in values):
+            raise ValueError('Expected one device scalar per stage metric')
+        row = cp.empty(len(values), dtype=cp.float64)
+        _pack_scalars(len(values))(*values, row)
+        return row
+
+
+@cache
+def _pack_scalars(count: int) -> cp.ElementwiseKernel:
+    """Copy all scalar metrics in one launch, preserving the named tuple order."""
+    import cupy as cp
+
+    names = StageSummary._fields[:count]
+    inputs = ', '.join(('bool ' if name.endswith('_ok') else 'float64 ') + name for name in names)
+    stores = ' '.join(f'row[{i}] = {name};' for i, name in enumerate(names))
+    # Scalar inputs give exactly one writer. Only the output is a vector.
+    return cp.ElementwiseKernel(inputs, 'raw float64 row', stores, f'pack_stage_{count}')
 
 
 class PendingStage(NamedTuple):

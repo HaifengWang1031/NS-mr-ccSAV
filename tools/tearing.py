@@ -25,7 +25,7 @@ from run_support.tearing import basis_digest, load_checkpoint, save_checkpoint
 from solver.adaptivity import (
     AdaptiveContinuation, AdaptiveResult, IController, ScalarAmplitudeControl, integrate_adaptive,
 )
-from solver.fourier_legendre import TearingModel, TearingParameters
+from solver.fourier_legendre import TearingModel, TearingParameters, create_model
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 
 
@@ -294,10 +294,7 @@ def main() -> None:
         start = perf_counter()
         p = TearingParameters()
         cpu = TearingModel(p.space(*RESOLUTIONS[case.resolution]), p, compact=case.compact)
-        model: Any = cpu
-        if case.backend == 'cuda':
-            from solver_gpu.fourier_legendre import CudaFourierLegendreMHD
-            model = CudaFourierLegendreMHD(cpu)
+        model: Any = create_model(cpu, backend=case.backend)
         try:
             integrate_blocks(case, cpu, model, folder, args.resume,
                              args.pause_at or case.end, perf_counter()-start)

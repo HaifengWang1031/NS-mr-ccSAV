@@ -20,7 +20,7 @@ def gpu(request):
         raise
     if not count:
         pytest.skip('No visible CUDA device')
-    from solver_gpu.fourier_legendre import CudaFourierLegendreMHD
+    from solver.fourier_legendre.cuda import CudaFourierLegendreMHD
 
     cpu = TearingModel(ChannelSpace(6, 24, 2.4))
     model = CudaFourierLegendreMHD(cpu, graph=request.param)

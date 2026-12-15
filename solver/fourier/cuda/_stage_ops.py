@@ -18,8 +18,8 @@ from solver.schemes.device_stage import (
     WeightedTerm,
 )
 
-from .._stage_arrays import correct
-from .._stage_summary import PendingStage, StageSummary, checked_stage_records
+from solver.cuda.stage_arrays import correct
+from solver.cuda.stage_summary import PendingStage, StageSummary, checked_stage_records
 from ._nonlinear import _tiled_mhd
 from ._reductions import mhd_divergence, mhd_stage_metrics, ns_stage_metrics, response_metrics, sav_pairings
 from ._stage_band import merge

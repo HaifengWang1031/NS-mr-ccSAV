@@ -15,8 +15,8 @@ import numpy as np
 from solver.spectral.assembly import Space
 from solver.spectral.solenoidal_woodbury import parity_axes
 
-from .._batch_blas import BatchBLAS, BoundaryCholesky
-from .._cuda_graph import GraphExecution
+from solver.cuda.blas import BatchBLAS, BoundaryCholesky
+from solver.cuda.graph import GraphExecution
 
 
 class _AxisMatrices(NamedTuple):

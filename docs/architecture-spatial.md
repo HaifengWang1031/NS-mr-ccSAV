@@ -71,7 +71,7 @@ HDF5 记录契约不作为本模型的温度记录接口。见 [Boussinesq 说�
 [模态](../solver/fourier_legendre/modes.py)拥有广义特征基、移位和双场全散度，
 [变换](../solver/fourier_legendre/fields.py)拥有公共求积、总场和能量配对。
 换 $Q$ 用 `transfer` 保留物理场。CUDA 从同一个 CPU 模型上传基，
-[阶段适配器](../solver_gpu/fourier_legendre/_stage.py)使用 `gpu-fem` 的 cuBLAS 绑定，
+[阶段适配器](../solver/fourier_legendre/cuda/_stage.py)使用 `gpu-fem` 的 cuBLAS 绑定，
 支持直接执行与图重放，时间公式仍在共享三阶 SAV 内。只比较同一基下的谱系数。
 启动和双向扫描的普通 SDIRK3 记录与 CUDA 三阶 SAV 记录分开，
 分窗重放每窗从 CPU 状态开始，不能替代连续轨迹的比较。覆盖

@@ -40,8 +40,8 @@ def _problem(case: str, n: int, cuda: bool) -> tuple[Any, Any]:
     plasma: Any = LegendreMHD
     driven: Any = LegendreMHDLid
     if cuda:
-        from solver_gpu.fourier import CudaFourier, CudaFourierMHD
-        from solver_gpu.spectral import CudaLegendreMHD, CudaLegendreMHDLid, CudaSolenoidalSpectral
+        from solver.fourier.cuda import CudaFourier, CudaFourierMHD
+        from solver.spectral.cuda import CudaLegendreMHD, CudaLegendreMHDLid, CudaSolenoidalSpectral
         ns, mhd = CudaFourier, CudaFourierMHD
         wall, plasma, driven = CudaSolenoidalSpectral, CudaLegendreMHD, CudaLegendreMHDLid
 

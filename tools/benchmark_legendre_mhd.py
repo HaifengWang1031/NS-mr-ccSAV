@@ -40,7 +40,7 @@ def run_case(cpu: LegendreMHD, initial: LegendreMHDState, backend: str, linear: 
     model: Any
     if device:
         import cupy as cp
-        from solver_gpu.spectral import CudaLegendreMHD
+        from solver.spectral.cuda import CudaLegendreMHD
         model_type: Any = CudaLegendreMHD
     else:
         model_type = LegendreMHD

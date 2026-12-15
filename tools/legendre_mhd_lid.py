@@ -91,7 +91,7 @@ def _publish(path: Path, data: dict[str, Any]) -> None:
 def _model(cfg: Config) -> Any:
     factory: Any = LegendreMHDLid
     if cfg.backend == 'cuda':
-        from solver_gpu.spectral import CudaLegendreMHDLid
+        from solver.spectral.cuda import CudaLegendreMHDLid
         factory = CudaLegendreMHDLid
     return factory(Space(cfg.n), 1/cfg.re, 1/cfg.rm, vertical_field=cfg.b,
                    tolerance=cfg.tolerance, linear_solver=cfg.linear_solver)

@@ -294,7 +294,7 @@ The earlier warning that the default convection rule underintegrates high modes 
 ## CUDA Legendre
 
 在支持 CUDA 12 的 NVIDIA Linux x86-64 / WSL2 环境执行 `uv sync --locked --extra gpu`。
-`solver_gpu.spectral.CudaSpectral` 与 CPU `SpectralModel` 使用同一单元矩形、速度基、
+`solver.spectral.cuda.CudaSpectral` 与 CPU `SpectralModel` 使用同一单元矩形、速度基、
 压力基和去混叠节点。这不是双周期 Fourier 实现，也不会在 CUDA 不可用时自动回退 CPU。
 
 ```python
@@ -304,7 +304,7 @@ from solver.adaptivity import IController, integrate_adaptive
 from solver.core import State
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 from solver.spectral.assembly import Space
-from solver_gpu.spectral import CudaSpectral
+from solver.spectral.cuda import CudaSpectral
 
 space = Space(16, 1.3, .8)
 model = CudaSpectral(space, nu=.1)

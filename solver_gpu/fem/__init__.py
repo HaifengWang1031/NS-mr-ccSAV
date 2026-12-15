@@ -1,4 +1,4 @@
-"""Optional CUDA FP64 Taylor–Hood model."""
-from .model import CudaFEM
+"""Compatibility imports for solver.fem.cuda."""
+from solver.fem.cuda import CudaFEM
 
 __all__ = ['CudaFEM']

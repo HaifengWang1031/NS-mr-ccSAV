@@ -5,7 +5,7 @@ from scipy.sparse.linalg import spsolve
 from skfem import MeshTri
 
 from solver.fem import FEMModel, MeshSpace, Space
-from solver_gpu.fem._assembly import VelocityLayout, shifted_system
+from solver.fem.cuda._assembly import VelocityLayout, shifted_system
 
 
 def test_free_order_and_wall_values_match_the_host_model() -> None:

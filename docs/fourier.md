@@ -246,7 +246,7 @@ SDIRK3-mr-ccSAV + I 使用独立的 `experiments.mhd_r1.adaptive_run`，支持�
 ## CUDA Fourier
 
 在 Linux x86-64 / WSL2 上使用 NVIDIA 驱动，通过 `uv sync --locked --extra gpu`
-安装可选依赖。`solver_gpu.fourier` 可在没有 CUDA 的环境导入，但构造 CUDA 模型时
+安装可选依赖。`solver.fourier.cuda` 可在没有 CUDA 的环境导入，但构造 CUDA 模型时
 没有可用设备会报错，不回退 CPU。`device=0` 指第一张可见卡。
 
 ```python
@@ -255,7 +255,7 @@ from solver.adaptivity import IController, ScalarErrorControl, integrate_adaptiv
 from solver.core import State
 from solver.fourier import FourierSpace
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
-from solver_gpu.fourier import CudaFourier
+from solver.fourier.cuda import CudaFourier
 
 s = FourierSpace(64, 48)
 initial = State(0., .1 * np.sin(s.y), .1 * np.cos(s.x))

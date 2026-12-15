@@ -7,6 +7,7 @@ field traces, double divergence, finite energy, and record the memory used.
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -18,14 +19,14 @@ import numpy as np
 
 from run_support.source import benchmark_provenance, digest
 from solver.adaptivity import ScalarAmplitudeControl, integrate_adaptive
-from solver.fourier_legendre import TearingModel, TearingParameters
+from solver.fourier_legendre import TearingModel, TearingParameters, create_model
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
-from solver_gpu.fourier_legendre import CudaFourierLegendreMHD
 from tools.tearing import Case, RESOLUTIONS, publish
 
 
 def measure(label: str, graph: bool, output: Path, *, compact: bool = False) -> None:
     import cupy as cp
+    import_module('solver.fourier_legendre.cuda')  # Exclude lazy imports from setup time.
     k, n = RESOLUTIONS[label]
     case = Case(label, 'T1', 'cuda', 1., max_step=1.6/k, compact=compact)
     params = TearingParameters()
@@ -66,7 +67,7 @@ def measure(label: str, graph: bool, output: Path, *, compact: bool = False) -> 
     tracker = PoolPeak()
     tic = perf_counter()
     with tracker:
-        gpu = CudaFourierLegendreMHD(cpu, graph=graph)
+        gpu = create_model(cpu, backend='cuda', graph=graph)
     initial = gpu.upload_state(raw)
     sync()
     manifest['gpu_setup_s'] = perf_counter()-tic
