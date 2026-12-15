@@ -237,11 +237,12 @@ def test_flux_replay_retains_both_load_and_lid_work_across_streams(cuda_modules)
         gpu._quadrature.nonlinear(fields[0])
 
 
-def test_woodbury_replay_keeps_results_across_shift_batch_and_stream_changes(cuda_modules):
+@pytest.mark.parametrize('solver, solves', [('direct', 5), ('woodbury', 8)])
+def test_solutions_survive_shift_batch_and_stream_changes(cuda_modules, solver, solves):
     cp, model = cuda_modules
     space = Space(15, 1.5, .75)
     cpu = SolenoidalModel(space, .05)
-    gpu = model(space, .05, linear_solver='woodbury')
+    gpu = model(space, .05, linear_solver=solver)
     rng = np.random.default_rng(291)
     streams = (cp.cuda.Stream(non_blocking=True), cp.cuda.Stream(non_blocking=True))
     cp.cuda.get_current_stream().synchronize()
@@ -256,7 +257,7 @@ def test_woodbury_replay_keeps_results_across_shift_batch_and_stream_changes(cud
                 stream.synchronize()
             saved.extend(zip(actual, expected, strict=True))
             cp.get_default_memory_pool().free_all_blocks()
-        assert gpu.performance_metrics() == {'stokes_factorizations': 3, 'stokes_solves': 8}
+        assert gpu.performance_metrics() == {'stokes_factorizations': 3, 'stokes_solves': solves}
         # Read every result only after the last replay, so output aliasing is visible.
         for result, reference in saved:
             np.testing.assert_allclose(result.velocity.get(), reference.velocity, atol=2e-11, rtol=0.)

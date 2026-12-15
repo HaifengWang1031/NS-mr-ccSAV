@@ -80,6 +80,7 @@ class _ReducedSystem:
         self._rhs = cp.empty((graph.shape[0], 2), dtype=cp.float64, order='F')
         self._key: tuple[float, float] | None = None
         self._solver: DirectSolver | None = None
+        self._stream: cp.cuda.Stream | None = None
         self._free: finalize | None = None
         self.factorizations = 0
         self.solves = 0
@@ -91,6 +92,25 @@ class _ReducedSystem:
     def solve(self, rhs: cp.ndarray, mass: float, viscosity: float) -> cp.ndarray:
         if self._free is not None and not self._free.alive:
             raise RuntimeError('CUDA solenoidal Stokes solver was closed')
+        # Reusing a cuDSS factor on a different nonblocking stream can return
+        # stale solutions. Keep its matrix, RHS and entire solve on one stream.
+        caller = cp.cuda.get_current_stream()
+        if self._stream is None:
+            self._stream = caller
+        # Allocate on the caller so its pool owns the result through consumption.
+        result = cp.empty_like(rhs, order='F')
+        if self._stream.ptr == caller.ptr:
+            self._solve_into(rhs, mass, viscosity, result)
+        else:
+            self._stream.wait_event(caller.record())
+            try:
+                with self._stream:
+                    self._solve_into(rhs, mass, viscosity, result)
+            finally:
+                caller.wait_event(self._stream.record())
+        return result
+
+    def _solve_into(self, rhs: cp.ndarray, mass: float, viscosity: float, result: cp.ndarray) -> None:
         if self._key != (mass, viscosity):
             self._key = None
             self._scale = 1./cp.sqrt(mass*self._dm + viscosity*self._dk)
@@ -107,7 +127,6 @@ class _ReducedSystem:
 
         assert self._solver is not None
         # The SAV stage is exactly one pair. Public solves may have any number of columns.
-        result = cp.empty_like(rhs, order='F')
         scale = self._scale[:, None]
         for start in range(0, rhs.shape[1], 2):
             columns = rhs[:, start:start+2]
@@ -118,7 +137,6 @@ class _ReducedSystem:
             solution = self._solver.solve()
             cp.multiply(scale, solution[:, :count], out=result[:, start:start+2])
             self.solves += 1
-        return result
 
 
 class CurlStokes(VelocityForms):
