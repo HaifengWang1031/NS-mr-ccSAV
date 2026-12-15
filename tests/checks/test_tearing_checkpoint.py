@@ -82,3 +82,13 @@ def test_invalid_history_is_rejected_on_write_and_after_rehash(tmp_path, change)
     path.with_suffix('.sha256').write_text(digest(path))
     with pytest.raises(ValueError, match='history'):
         load_checkpoint(tmp_path, 'id', q.size)
+
+
+def test_compact_identity_binds_both_phase_order_and_rotation() -> None:
+    model = TearingModel(ChannelSpace(2, 128, 2.4), compact=True)
+    original = basis_digest(model)
+    for name in ('blocks', 'order', 'eigenvalues'):
+        table = getattr(model.modes, name).copy()
+        table.flat[0] += 1
+        changed = SimpleNamespace(modes=replace(model.modes, **{name: table}))
+        assert basis_digest(changed) != original

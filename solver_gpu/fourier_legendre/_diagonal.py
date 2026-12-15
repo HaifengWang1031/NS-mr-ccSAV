@@ -7,6 +7,8 @@ import cupy as cp
 import numpy as np
 
 from solver.fourier_legendre import FourierLegendreMHD
+from solver.fourier_legendre._compact_diagonal import CompactDiagonal
+from solver.fourier_legendre._compact_modes import CompactModes
 from solver.fourier_legendre.fields import Transforms
 from solver.fourier_legendre.modes import Diagonal
 
@@ -18,10 +20,14 @@ class DeviceDiagonal(Diagonal):
     """Replay the three fixed-size maps. Shifts and input states remain dynamic."""
 
     def __init__(self, cpu: FourierLegendreMHD, graph: bool) -> None:
+        assert not isinstance(cpu.modes, CompactModes)
         super().__init__(cpu.space, cpu.modes, cpu.eta/cpu.nu, cp)
         # The partner permutation may have made the row map strided. Convert
         # it once, before any graph reserves its own temporary storage.
         self.transverse = cp.ascontiguousarray(self.transverse)
+        self._setup_device(graph)
+
+    def _setup_device(self, graph: bool) -> None:
         self.graph = graph
         self._blas = BatchBLAS() if graph else None
         self._execution = GraphExecution() if graph else None
@@ -54,6 +60,8 @@ class DeviceDiagonal(Diagonal):
         # CuPy rebinds the cuBLAS stream on every @, which is forbidden during
         # capture. Bind one private handle and use strided, row-major batches.
         self._blas.bind()
+        if left.ndim == right.ndim == 2:
+            return self._blas.matmul(left, right)
         shape = np.broadcast_shapes(left.shape[:-2], right.shape[:-2])
 
         def batch(a: cp.ndarray) -> cp.ndarray:
@@ -103,3 +111,12 @@ class DeviceDiagonal(Diagonal):
         if self._blas is not None:
             self._blas.close()
             self._blas = None
+
+
+class CompactDeviceDiagonal(DeviceDiagonal, CompactDiagonal):
+    """Share graph execution and BLAS with the dense layout, with factored row maps."""
+
+    def __init__(self, cpu: FourierLegendreMHD, graph: bool) -> None:
+        assert isinstance(cpu.modes, CompactModes)
+        CompactDiagonal.__init__(self, cpu.space, cpu.modes, cpu.eta/cpu.nu, cp)
+        self._setup_device(graph)

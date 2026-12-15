@@ -21,7 +21,7 @@ from numpy.polynomial.legendre import legvander
 from run_support.records import begin_run, fail_run, finish_run
 from run_support.source import PROJECT, provenance
 from solver.fourier_legendre import ChannelSpace, FourierLegendreMHD
-from solver.fourier_legendre.modes import apply_rows
+from solver.fourier_legendre.modes import Modes, apply_rows
 from solver.integrate import Result, integrate
 from solver.schemes.sdirk3 import SDIRK3
 
@@ -54,6 +54,8 @@ class Config:
 
 def _store(path: Path, model: FourierLegendreMHD, result: Result) -> None:
     """Save every accepted node and actual snapshot times, including failed prefixes."""
+    if not isinstance(model.modes, Modes):
+        raise TypeError('Bandaru snapshots require the channel model with dense modes')
     space = model.space
     x = np.linspace(0., space.length, NX)
     z = -np.cos(np.linspace(0., np.pi, NZ))

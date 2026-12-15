@@ -5,6 +5,8 @@ import numpy as np
 from numpy.polynomial.legendre import legvander
 from scipy.special import roots_legendre
 
+from ._compact_fields import CompactTransforms
+from ._compact_modes import CompactModes
 from .model import ChannelState, FourierLegendreMHD
 from .modes import apply_rows
 from .space import Array, ChannelSpace, Fields
@@ -38,7 +40,7 @@ class TearingModel(FourierLegendreMHD):
     """
 
     def __init__(self, space: ChannelSpace, parameters: TearingParameters = TearingParameters(),
-                 *, tolerance: float = 1.e-10) -> None:
+                 *, tolerance: float = 1.e-10, compact: bool = False) -> None:
         h = parameters.half_height
         if (space.kmax < 2 or space.kappa != h*parameters.k
                 or not np.isfinite(tolerance) or tolerance <= 0):
@@ -46,7 +48,8 @@ class TearingModel(FourierLegendreMHD):
         self.parameters = parameters
         self.Q = self.beta = None
         self._build(space, nu=parameters.nu/h**2, eta=parameters.eta/h**2,
-                    c=1/h**2, m=1/h**2, drive=0., wall_amplitude=0., tolerance=tolerance)
+                    c=1/h**2, m=1/h**2, drive=0., wall_amplitude=0., tolerance=tolerance,
+                    compact=compact)
 
     def initial(self) -> ChannelState:
         """Project in magnetic energy using (grad A,grad phi)=(A,-Delta phi).
@@ -67,8 +70,20 @@ class TearingModel(FourierLegendreMHD):
         q = np.zeros(space.shape)
         for row, value in ((0, 3*np.sqrt(3.)/4), (1, eps), (space.kmax+2, eps**2)):
             norm = np.sqrt(space.length if row == 0 else space.length/2)
-            q[1, row] = value*norm*(self.modes.curl[1, row]@integral)
+            curl = (self.modes.map(1, row, 'curl') if isinstance(self.modes, CompactModes)
+                    else self.modes.curl[1, row])
+            q[1, row] = value*norm*(curl@integral)
         return self.state(0., q.ravel())
+
+    def canonical(self, vector: Array) -> tuple[Array, Array]:
+        """Portable stream and flux coefficients, including the axial velocity mean."""
+        if isinstance(self.transforms, CompactTransforms):
+            return self.transforms.canonical(vector)
+        assert not isinstance(self.modes, CompactModes)
+        q = vector.reshape(self.space.shape)
+        stream, flux = apply_rows(q, self.modes.potential)
+        stream[0] = q[0, 0]@self.modes.axial[0, 0]
+        return stream, flux
 
     def physical_fields(self, state: ChannelState, x: Array, y: Array) -> Fields:
         """Return velocity, magnetic field, vorticity and signed J=-Delta A on [x,y]."""
@@ -82,6 +97,5 @@ class TearingModel(FourierLegendreMHD):
         if (x.ndim != 1 or y.ndim != 1 or not np.isfinite(x).all()
                 or not np.isfinite(y).all() or np.any(abs(y) > h)):
             raise ValueError('Expected finite axes with y in [-4,4]')
-        magnetic = self.vector(state).reshape(self.space.shape)[1]
-        coefficients = apply_rows(magnetic, self.modes.potential[1])
+        coefficients = self.canonical(self.vector(state))[1]
         return self.space.fourier(x/h)@coefficients@legvander(y/h, self.space.n+3).T

@@ -15,6 +15,10 @@
 项目范围见 [CONTEXT](../CONTEXT.md) 和 [规格](spec.md)，术语见 [GLOSSARY](../GLOSSARY.md)。
 [验证记录](validation.md) 说明哪些工况已实测，以及结果适用的网格和时间范围。
 
+磁撕裂的 [紧凑存储](architecture-spatial.md#compact-tearing) 由 `TearingModel(compact=True)`
+选择，CUDA 端跟随 CPU 布局。配置、源码清单和[基指纹](../run_support/tearing.py)
+共同约束续算。更换布局时从初值重算，比较时读取普通 Legendre 系数和物理诊断。
+
 ## 跟读一次三阶 SAV 试步
 
 1. 从 [integrate_adaptive](../solver/adaptivity/controller.py) 进入 `_advance` 主循环。试步失败时

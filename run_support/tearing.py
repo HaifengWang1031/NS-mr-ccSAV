@@ -26,7 +26,9 @@ def basis_digest(cpu: Any) -> str:
     """Bind modal coefficients to their actual basis, including SVD signs."""
     result = sha256()
     names: tuple[str, ...] = ('axial', 'potential', 'curl', 'eigenvalues')
-    if cpu.modes.shen is not None:
+    if hasattr(cpu.modes, 'blocks'):
+        names = ('blocks', 'order', 'eigenvalues')
+    elif cpu.modes.shen is not None:
         names += ('shen',)
     for name in names:
         array = getattr(cpu.modes, name)

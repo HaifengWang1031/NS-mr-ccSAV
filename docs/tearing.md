@@ -73,6 +73,24 @@ $(V_j-V_{j-2})/(2j+3)$，下标越界补零。平均轴向速度单独处理，�
 半高全宽变化小于 5%，主要峰时差小于 $0.5$。以较细组为分母。粗网格只判断事件存在性。
 峰超出采样窗、缺测、无法配对或分支中断均不作通过处理。不得因总能量衰减就认定局部结构已收敛。
 
+## S7 候选配置的短测
+
+S7 取 $(K,n)=(256,1024)$。在显存受限的设备上，显式选择
+[紧凑存储](architecture-spatial.md#compact-tearing)，保持双精度、原求积和四阶段检查。
+T1 配合 $\Delta t_{\max}=1.6/256=0.00625$。先验证 16 个接受步，
+再从初值算到 $T=50$。仅核验资源占用、积分与归档完整性。应有 51 组诊断、
+$t=0,1,10,50$ 对应的 4 个全场，以及按物理时间或墙钟间隔写出的检查点。
+该短窗无法验证次生磁岛的峰值或电流片厚度，不代替第 5–8 步。
+正式长跑需另建运行，不能更改旧目录中的终点或存储布局进行续算。
+
+```sh
+python -m tools.benchmark_tearing --resolution S7 --compact --output runs/tearing/s7-preflight
+python -m tools.tearing --production --backend cuda --resolution S7 --compact \
+  --end 50 --time-level T1 --archive validation --directory runs/tearing/s7-t50
+python -m tools.report_tearing --run runs/tearing/s7-t50 --gate integrity \
+  --output reports/tearing/s7-t50
+```
+
 ## 数据与诊断
 
 - 采样区间依次为 $[0,100]$、$(100,140]$、$(140,175]$、$(175,210]$、$(210,250]$、

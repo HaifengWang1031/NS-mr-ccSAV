@@ -8,6 +8,8 @@ import numpy as np
 
 from solver.column_checks import ColumnChecks
 from solver.fourier_legendre import ChannelState, FourierLegendreMHD
+from solver.fourier_legendre._compact_fields import CompactTransforms
+from solver.fourier_legendre._compact_modes import CompactModes
 from solver.fourier_legendre.fields import Transforms
 from solver.fourier_legendre.model import Response, diagnostics
 from solver.fourier_legendre.space import Array
@@ -31,15 +33,21 @@ class CudaFourierLegendreMHD:
         try:
             import cupy as cp
 
-            from ._diagonal import DeviceDiagonal
+            from ._diagonal import CompactDeviceDiagonal, DeviceDiagonal
         except (ImportError, OSError) as exc:
             raise RuntimeError('CUDA Fourier–Legendre requires the gpu-fem environment') from exc
         self.cpu, self._cp, self._device = cpu, cp, cp.cuda.Device(device)
         self._owner = object()
         self.nu, self.size, self.tolerance = cpu.nu, cpu.size, cpu.tolerance
         with self._device:
-            self.op = DeviceDiagonal(cpu, graph)
-            self.transforms = Transforms(cpu.space, cpu.modes, self.op, cpu.wall_amplitude, cpu.weight)
+            self.op: DeviceDiagonal
+            self.transforms: Transforms
+            if isinstance(cpu.modes, CompactModes):
+                self.op = CompactDeviceDiagonal(cpu, graph)
+                self.transforms = CompactTransforms(cpu.space, self.op, cpu.wall_amplitude, cpu.weight)
+            else:
+                self.op = DeviceDiagonal(cpu, graph)
+                self.transforms = Transforms(cpu.space, cpu.modes, self.op, cpu.wall_amplitude, cpu.weight)
             self.drive_load = cp.asarray(cpu.drive_load)
             self.pressure = cp.empty(0, dtype=cp.float64)
             self.op.prepare(self.transforms, cpu.c, cpu.m)

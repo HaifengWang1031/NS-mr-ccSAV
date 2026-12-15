@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 from numpy.polynomial.legendre import legvander
 
+from ._compact_modes import CompactModes
 from .modes import Diagonal, Modes, apply_rows
 from .space import Array, ChannelSpace, Fields
 
@@ -40,8 +41,10 @@ class Transforms:
         omega, j = op.matmul(op.X, op.rows(q, self.curl))
         return Fields(u, w, bx+self.lift[1], bz+self.lift[2], omega, j)
 
-    def evaluate(self, vector: Array, x: Array, z: Array, modes: Modes) -> Fields:
+    def evaluate(self, vector: Array, x: Array, z: Array, modes: Modes | CompactModes) -> Fields:
         """Independent synthesis on user axes, ordered [x,z]."""
+        if not isinstance(modes, Modes):
+            raise TypeError('Dense synthesis requires dense modes')
         if (x.ndim != 1 or z.ndim != 1 or not np.isfinite(x).all()
                 or not np.isfinite(z).all() or np.any(abs(z) > 1)):
             raise ValueError('Expected finite 1D axes with -1 <= z <= 1')

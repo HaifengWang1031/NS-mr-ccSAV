@@ -26,12 +26,12 @@ from solver.adaptivity import (
     AdaptiveContinuation, AdaptiveResult, IController, ScalarAmplitudeControl, integrate_adaptive,
 )
 from solver.fourier_legendre import TearingModel, TearingParameters
-from solver.fourier_legendre.modes import apply_rows
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 
 
 RESOLUTIONS = {'S0': (32, 64), 'S1': (64, 96), 'S2': (128, 256), 'S3': (128, 512),
-               'S4': (128, 768), 'S5': (192, 768), 'S6': (192, 1024)}
+               'S4': (128, 768), 'S5': (192, 768), 'S6': (192, 1024),
+               'S7': (256, 1024)}
 RTOLS = {'T1': 5.e-5, 'T2': 1.e-5, 'T3': 2.e-6}
 
 
@@ -58,6 +58,7 @@ class Case:
     log_seconds: float = 60.
     max_step: float | None = None
     archive: str = 'raw'
+    compact: bool = False
 
     def control(self) -> IController:
         return IController(atol=self.atol, rtol=RTOLS[self.time_level],
@@ -125,7 +126,7 @@ def write_block(folder: Path, cpu: TearingModel, model: Any, run: AdaptiveResult
             for i, state in enumerate(run.snapshots):
                 q = host_vector(model, state)
                 qs[i] = q
-                flux[i] = apply_rows(q.reshape(cpu.space.shape)[1], cpu.modes.potential[1])
+                flux[i] = cpu.canonical(q)[1]
     path.replace(target)
     return dict(file=target.name, sha256=digest(target), first=run.times[0], last=run.final.t,
                 frames=count, previous_o=previous_o, seconds=run.seconds, accepted=run.accepted_steps,
@@ -268,6 +269,7 @@ def main() -> None:
     parser.add_argument('--archive', choices=['raw', 'validation', 'full'], default='raw')
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--production', action='store_true')
+    parser.add_argument('--compact', action='store_true', help='Share parity blocks and wall tables (even n >= 128)')
     args = parser.parse_args()
     if not 0. < args.end <= 400 or (args.pause_at is not None and not 0 < args.pause_at < args.end):
         parser.error('Invalid absolute end or pause time')
@@ -281,7 +283,8 @@ def main() -> None:
             parser.error('Production requires a step cap at most 1.6/K')
     if args.max_step is not None and (not np.isfinite(args.max_step) or args.max_step < Case.step):
         parser.error('The maximum step must be finite and at least the starting step')
-    case = Case(args.resolution, args.time_level, args.backend, args.end, max_step=args.max_step, archive=args.archive)
+    case = Case(args.resolution, args.time_level, args.backend, args.end, max_step=args.max_step,
+                archive=args.archive, compact=args.compact)
     folder = args.directory
     if not args.resume:
         folder.mkdir(parents=True, exist_ok=False)
@@ -290,7 +293,7 @@ def main() -> None:
         (folder/'checkpoints').mkdir(exist_ok=True)
         start = perf_counter()
         p = TearingParameters()
-        cpu = TearingModel(p.space(*RESOLUTIONS[case.resolution]), p)
+        cpu = TearingModel(p.space(*RESOLUTIONS[case.resolution]), p, compact=case.compact)
         model: Any = cpu
         if case.backend == 'cuda':
             from solver_gpu.fourier_legendre import CudaFourierLegendreMHD

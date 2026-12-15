@@ -24,10 +24,10 @@ from solver_gpu.fourier_legendre import CudaFourierLegendreMHD
 from tools.tearing import Case, RESOLUTIONS, publish
 
 
-def measure(label: str, graph: bool, output: Path) -> None:
+def measure(label: str, graph: bool, output: Path, *, compact: bool = False) -> None:
     import cupy as cp
     k, n = RESOLUTIONS[label]
-    case = Case(label, 'T1', 'cuda', 1., max_step=1.6/k)
+    case = Case(label, 'T1', 'cuda', 1., max_step=1.6/k, compact=compact)
     params = TearingParameters()
     folder = output/label
     folder.mkdir(parents=True, exist_ok=False)
@@ -42,7 +42,7 @@ def measure(label: str, graph: bool, output: Path) -> None:
     sync()
     free_start, total = cp.cuda.runtime.memGetInfo()
     tic = perf_counter()
-    cpu = TearingModel(params.space(k, n), params)
+    cpu = TearingModel(params.space(k, n), params, compact=case.compact)
     raw = cpu.initial()
     manifest['cpu_setup_s'] = perf_counter()-tic
     x = np.linspace(0., 2*np.pi/params.k, 64, endpoint=False)
@@ -131,6 +131,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--resolution', required=True, choices=RESOLUTIONS)
     parser.add_argument('--eager', action='store_true')
+    parser.add_argument('--compact', action='store_true')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    measure(args.resolution, not args.eager, args.output)
+    measure(args.resolution, not args.eager, args.output, compact=args.compact)

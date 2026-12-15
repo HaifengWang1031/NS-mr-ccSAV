@@ -1,6 +1,7 @@
 """Generalized eigenmodes for the velocity and the magnetic curl space."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,23 +25,37 @@ def _energy_modes(mass: Array, weighted_curl: Array, driver: str) -> tuple[Array
     return lam, V
 
 
-def _parity_modes(raw: tuple[Array, Array, Array], wave: float, norm: Array,
-                  weight: float, mean_flow: bool, maps: Array, values: Array,
-                  shen: Array, magnetic: bool) -> None:
-    """Diagonalize both parity blocks, then merge their eigenmodes in frequency order."""
-    maps.fill(0.)
-    shen.fill(0.)
+def _parity_rows(parity: int, mean_flow: bool) -> tuple[slice, slice, slice]:
+    """Legendre degrees of the axial, potential and curl maps for a Shen block."""
+    same, opposite = slice(parity, None, 2), slice(1-parity, None, 2)
+    # Only the mean flow uses axial velocity itself as the primary polynomial.
+    return (same, same, opposite) if mean_flow else (opposite, same, same)
+
+
+def _parity_blocks(raw: tuple[Array, Array, Array], wave: float, norm: Array,
+                   weight: float, mean_flow: bool
+                   ) -> Iterator[tuple[tuple[Array, Array, Array], Array, Array]]:
+    """Yield the raw maps, rates and normalized Shen vectors of each parity."""
     for parity in (0, 1):
-        same, opposite = slice(parity, None, 2), slice(1-parity, None, 2)
-        # A derivative flips parity. Only the mean flow uses the axial
-        # velocity itself as the primary polynomial instead of a potential.
-        axial, curl = (same, opposite) if mean_flow else (opposite, same)
+        axial, same, curl = _parity_rows(parity, mean_flow)
         u, p, j = (np.ascontiguousarray(a[rows, same])
                    for a, rows in zip(raw, (axial, same, curl)))
         transverse = wave*p
         mass = (u.T*norm[axial])@u+(transverse.T*norm[same])@transverse
         lam, V = _energy_modes(mass, np.sqrt(norm[curl])[:, None]*j, 'gesdd')
         V /= np.sqrt(weight)
+        yield (u, p, j), lam, V
+
+
+def _parity_modes(raw: tuple[Array, Array, Array], wave: float, norm: Array,
+                  weight: float, mean_flow: bool, maps: Array, values: Array,
+                  shen: Array, magnetic: bool) -> None:
+    """Diagonalize both parity blocks, then merge their eigenmodes in frequency order."""
+    maps.fill(0.)
+    shen.fill(0.)
+    factors = _parity_blocks(raw, wave, norm, weight, mean_flow)
+    for parity, ((u, p, j), lam, V) in enumerate(factors):
+        axial, same, curl = _parity_rows(parity, mean_flow)
         values[same] = lam
         maps[0, same, axial] = (u@V).T
         maps[1, same, same] = (p@V).T
@@ -108,15 +123,19 @@ def apply_rows(vector: Any, maps: Any) -> Any:
 class Diagonal:
     """Pure modal shifts, full polynomial and physical divergence checks per RHS."""
 
-    def __init__(self, space: ChannelSpace, modes: Modes, ratio: float, xp: Any = np) -> None:
+    def _setup_grid(self, space: ChannelSpace, eigenvalues: Array, ratio: float, xp: Any) -> None:
         self.xp, self.shape = xp, space.shape
         self.size = int(np.prod(space.shape))
         self.X = xp.asarray(space.fourier(space.x))
         self.Z = xp.asarray(np.polynomial.legendre.legvander(space.quadrature[0], space.n+3))
         self.partner = xp.asarray(space.partner)
         self.wave = xp.asarray(space.signed[:, None])
-        self.rates = xp.asarray((modes.eigenvalues*np.array([1., ratio])[:, None, None]).ravel())
+        self.rates = xp.asarray((eigenvalues*np.array([1., ratio])[:, None, None]).ravel())
+
+    def __init__(self, space: ChannelSpace, modes: Modes, ratio: float, xp: Any = np) -> None:
+        self._setup_grid(space, modes.eigenvalues, ratio, xp)
         self.axial = xp.asarray(modes.axial)
+        self.mean_axial = self.axial[0, 0, :, 0]
         # Form transverse coefficients first. Differentiate those coefficients
         # separately from the x derivative of the axial field in every solve.
         self.shen = modes.shen is not None

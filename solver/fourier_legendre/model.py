@@ -9,6 +9,9 @@ import numpy as np
 
 from ..core import Stage
 from ..model import SolveResult
+from ._compact_diagonal import CompactDiagonal
+from ._compact_fields import CompactTransforms
+from ._compact_modes import CompactModes
 from .fields import Transforms
 from .modes import Diagonal, Modes
 from .space import Array, ChannelSpace, Fields
@@ -50,22 +53,30 @@ class FourierLegendreMHD:
                     drive=drive, wall_amplitude=wall_amplitude, tolerance=tolerance)
 
     def _build(self, space: ChannelSpace, *, nu: float, eta: float, c: float, m: float,
-               drive: float, wall_amplitude: float, tolerance: float) -> None:
+               drive: float, wall_amplitude: float, tolerance: float, compact: bool = False) -> None:
         """Set both nonlinear coefficients before constructing the energy coordinates."""
         self.space, self.nu, self.eta = space, nu, eta
         self.drive, self.wall_amplitude = drive, wall_amplitude
         self.c, self.m = c, m
         self.weight, self.tolerance = self.m/self.c, tolerance
-        self.modes = Modes.build(space, self.weight)
-        self.op = Diagonal(space, self.modes, self.eta/self.nu)
-        self.transforms = Transforms(space, self.modes, self.op, wall_amplitude, self.weight)
+        self.modes: Modes | CompactModes
+        self.op: Diagonal
+        self.transforms: Transforms
+        if compact:
+            self.modes = CompactModes.build(space, self.weight)
+            self.op = CompactDiagonal(space, self.modes, self.eta/self.nu)
+            self.transforms = CompactTransforms(space, self.op, wall_amplitude, self.weight)
+        else:
+            self.modes = Modes.build(space, self.weight)
+            self.op = Diagonal(space, self.modes, self.eta/self.nu)
+            self.transforms = Transforms(space, self.modes, self.op, wall_amplitude, self.weight)
         self.x, self.z = space.x[:, None], space.quadrature[0][None, :]
         self.size = self.op.size
         self._zero = np.zeros(self.size)
         self._zero.flags.writeable = False
         self._pressure = np.empty(0)
         load = np.zeros(space.shape)
-        load[0, 0] = 2*np.sqrt(space.length)*drive*self.modes.axial[0, 0, :, 0]
+        load[0, 0] = 2*np.sqrt(space.length)*drive*self.op.mean_axial
         self.drive_load = load.ravel()
         self.drive_load.flags.writeable = False
         self._drive: Callable[[float], Array] = lambda t: self.drive_load
@@ -194,7 +205,7 @@ def diagnostics(tables: Transforms, vector: Any, nu: float, drive: float, r: flo
     kinetic, perturbation = .5*q2.reshape(2, -1).sum(axis=1)
     magnetic = perturbation+tables.background_energy
     viscous, ohmic = nu*(op.rates*q2).reshape(2, -1).sum(axis=1)
-    flux = 2*(vector[:op.shape[-1]]@op.axial[0, 0, :, 0])/np.sqrt(tables.space.length)
+    flux = 2*(vector[:op.shape[-1]]@op.mean_axial)/np.sqrt(tables.space.length)
     values = xp.stack((physical[0, 0], physical[0, 1], kinetic, magnetic, perturbation,
                        kinetic+magnetic, viscous, ohmic, viscous+ohmic, flux, u.mean(),
                        (bx*bx+bz*bz).mean(), xp.sqrt((bz*bz).mean()), drive*flux*tables.space.length))

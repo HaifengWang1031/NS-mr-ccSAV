@@ -78,6 +78,18 @@ HDF5 记录契约不作为本模型的温度记录接口。见 [Boussinesq 说�
 [算子](../tests/core/test_fourier_legendre.py)、[精度](../tests/core/test_fourier_legendre_accuracy.py)、
 [实卡](../tests/gpu/test_fourier_legendre.py)与[记录检查](../tests/checks/test_fourier_legendre_workflow.py)。
 
+<a id="compact-tearing"></a>
+**磁撕裂的紧凑存储**适用于偶数 $n\ge128$，默认仍用原稠密布局。
+[本征基](../solver/fourier_legendre/_compact_modes.py)按场与非负波数逐块构造，保存奇偶两个
+半阶矩阵和稳定排序的逆置换。正弦、余弦以及同一阶段的多个右端共享这对矩阵。
+[紧凑对角求解](../solver/fourier_legendre/_compact_diagonal.py)保留原有能量坐标、
+移位分母、逐列残差和双场散度判据。流向和法向导数分别在系数空间计算，再检查整个求积网格。
+[场变换](../solver/fourier_legendre/_compact_fields.py)将旋转后的 Shen 系数映射到同一组
+求积点，载荷沿相反顺序应用有权转置。六张法向表在所有波数间共用。
+平均轴向速度单独采用 Dirichlet 基。检查点包含紧凑基的块、排列及谱值的联合指纹，
+完整基矩阵只需重新构造。测试覆盖[投影、散度故障](../tests/core/test_compact_fields.py)、
+[变步长](../tests/core/test_tearing_compact.py)和[实卡图回放](../tests/gpu/test_tearing_compact.py)。
+
 [`ChannelMHD`](../solver/channel/mhd.py) 是流向周期、静止无滑移壁的独立二维电阻 MHD 模型。
 速度复用 Channel MAC 与流向 FFT Stokes（一次组装几何带，不同移位精确分解）。
 SAV 的同移位双右端批量推进速度与磁扩散，诊断仍逐列检查。磁场以顶点磁通函数的齐次扰动推进，

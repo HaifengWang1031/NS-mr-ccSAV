@@ -12,7 +12,6 @@ import h5py
 import numpy as np
 
 from solver.fourier_legendre import TearingModel
-from solver.fourier_legendre.modes import apply_rows
 from solver.fourier_legendre.space import Array
 
 
@@ -22,10 +21,7 @@ KEY_TIMES = (0, 1, 10, 50, 100, 140, 146, 153, 160, 170, 175, 177, 179, 180, 181
 
 def canonical(cpu: TearingModel, q: Array) -> tuple[Array, Array]:
     """Transform both fields to ordinary Legendre polynomials without truncation."""
-    pair = q.reshape(cpu.space.shape)
-    stream, flux = apply_rows(pair, cpu.modes.potential)
-    stream[0] = pair[0, 0]@cpu.modes.axial[0, 0]
-    return stream, flux
+    return cpu.canonical(q)
 
 
 def tail_energy(q: Array, stream: Array, flux: Array, kappa: float) -> tuple[float, float]:
