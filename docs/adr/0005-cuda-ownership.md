@@ -12,17 +12,18 @@
 | [共享 CUDA 代码](../../solver/cuda/) | 驻留状态、标量校正、摘要打包、图执行、BLAS 和跨流事件 |
 | [通道](../../solver/fourier_legendre/cuda/)、[周期](../../solver/fourier/cuda/)、[矩形谱](../../solver/spectral/cuda/)、[MAC](../../solver/mac/cuda/)、[FEM](../../solver/fem/cuda/) | 各自的空间算子、工作区、完整残差和模型类 |
 | 各包的 `factory.py` | 构造时选择一次设备，返回原生模型。默认 CPU，显式选择 CUDA 失败时抛出异常 |
-| [旧命名空间](../../solver_gpu/) | 转发原公开符号，保证新旧路径解析到同一个类 |
 
 ## 迁移已用的入口
 
-原来从 `solver_gpu.mac` 导入 `CudaMAC` 的脚本可以继续使用。新代码可直接导入 `solver.mac.cuda.CudaMAC`，或者调用 `solver.mac.create_model(grid, nu, backend="cuda")`。原有 `MACNavierStokes` 的 `backend` 仍代表 Stokes 求解器，在新工厂中用 `stokes_backend` 传入。只读快照程序只需要 `solver.mac.grid`。
+顶层 `solver_gpu` 兼容包已删除。旧脚本需将 `from solver_gpu.<方法> import ...` 改为 `from solver.<方法>.cuda import ...`。五个方法名分别为 `mac`、`fem`、`fourier`、`spectral` 和 `fourier_legendre`，公开类名不变。
+
+例如，可以写 `from solver.mac.cuda import CudaMAC`，或者调用 `solver.mac.create_model(grid, nu, backend="cuda")`。原有 `MACNavierStokes` 的 `backend` 仍代表 Stokes 求解器，在新工厂中用 `stokes_backend` 传入。只读快照程序只需要 `solver.mac.grid`。
 
 不保证以下划线开头的内部模块路径稳定。需要旧内核、未迁移的私有导入或严格同源续算时，保留原检出和依赖环境。新设备模型的上传、下载、关闭和边界限制见[设备约定](../architecture-cuda.md)。同一实例仅支持顺序使用。
 
 ## 实验身份与回归
 
-CPU 默认源码清单跳过设备目录。CUDA 基准包含共享和方法专属设备代码，不再扫描转发包。公共工厂和共享 CPU 代码仍计入两类来源。来源改变会产生新的运行身份，旧清单、结果和检查点保持原样。
+CPU 默认源码清单跳过设备目录。CUDA 基准包含共享和方法专属设备代码。公共工厂、共享 CPU 代码和 `pyproject.toml` 仍计入两类来源。从 mypy 配置移除旧包会改变新运行的源码指纹，旧清单、结果和检查点保持原样。
 
 旧 Legendre 报告按记录中的原目录名校验。要求相同脚本摘要的配对报告继续执行原检查。跨版本性能对照应让同一份计时程序分别调用两份检出，保存每份代码的身份和完整测量条件。
 

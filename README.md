@@ -144,7 +144,7 @@ gpu = mac.create_model(grid, nu=0.01, backend="cuda")
 | [fourier_legendre](solver/fourier_legendre/factory.py) | 传入通道空间及物理参数，或传入已经建好的通道或撕裂模模型复用基表 |
 | [fem](solver/fem/factory.py) | 封闭域 Taylor–Hood。开放圆柱流仍用 CPU 的 `OpenFlowModel` |
 
-原有模型类仍可直接构造。新代码从 `solver.<方法>.cuda` 导入设备类，旧的 `solver_gpu` 公开入口保留转发。迁移已有脚本和续算时请看[兼容说明](docs/adr/0005-cuda-ownership.md)。
+也可以从 `solver.<方法>.cuda` 直接导入设备类，例如 `from solver.mac.cuda import CudaMAC`。旧脚本的导入替换与续算要求见[迁移说明](docs/adr/0005-cuda-ownership.md)。
 
 在带 NVIDIA 驱动的 Linux x86-64 环境中，按用途选择一个依赖组。两个组固定了不同的 cuBLAS 版本，请分开安装。
 

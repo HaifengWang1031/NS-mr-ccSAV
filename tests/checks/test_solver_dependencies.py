@@ -14,7 +14,7 @@ CUDA_LIBRARIES = {'cupy', 'cupyx', 'cupy_backends', 'nvmath', 'cuda', 'nvidia'}
 
 def _is_device_module(name: str) -> bool:
     parts = name.split('.')
-    return parts[0] == 'solver_gpu' or (parts[0] == 'solver' and 'cuda' in parts[1:3])
+    return parts[0] == 'solver' and 'cuda' in parts[1:3]
 
 
 def _factory_blocks(tree: ast.Module) -> Iterator[ast.AST]:
@@ -46,16 +46,15 @@ def _violations(path: Path, source: str) -> Iterator[str]:
             root = name.partition('.')[0]
             uses_cuda = (_is_device_module(name) or root in CUDA_LIBRARIES
                          or name.split('.')[:2] == ['numba', 'cuda'])
-            if root in OUTSIDE_NUMERICS or (not device and uses_cuda):
+            if root == 'solver_gpu' or root in OUTSIDE_NUMERICS or (not device and uses_cuda):
                 yield f'{path}:{node.lineno} imports {name}'
             elif device and name.split('.')[:3] == ['solver', 'schemes', 'sdirk3_mrsav']:
                 yield f'{path}:{node.lineno} use schemes.device_stage'
 
 
-@pytest.mark.parametrize('package', ['solver', 'solver_gpu'])
-def test_numerics_do_not_own_run_storage_reports_or_experiment_commands(package):
+def test_numerics_do_not_own_run_storage_reports_or_experiment_commands():
     violations = []
-    for path in sorted((PROJECT/package).rglob('*.py')):
+    for path in sorted((PROJECT/'solver').rglob('*.py')):
         violations.extend(_violations(path.relative_to(PROJECT), path.read_text()))
     assert not violations, '\n'.join(violations)
 
@@ -76,10 +75,11 @@ def test_factory_can_only_load_its_own_backend_lazily():
     assert not list(_violations(path, 'def create_model():\n    from .cuda import CudaMAC'))
 
 
-@pytest.mark.parametrize('package', ['solver/cuda', 'solver/mac/cuda', 'solver_gpu/mac'])
+@pytest.mark.parametrize('package', ['solver/cuda', 'solver/mac/cuda'])
 def test_cuda_uses_stage_protocol_and_avoids_storage(package):
     path = Path(package)/'model.py'
     allowed = 'import cupy as cp\nfrom solver.schemes.device_stage import DeviceStage'
     assert not list(_violations(path, allowed))
+    assert list(_violations(path, 'from solver_gpu.mac import CudaMAC'))
     assert list(_violations(path, 'from solver.schemes import sdirk3_mrsav'))
     assert list(_violations(path, 'from run_support import source'))
