@@ -82,7 +82,7 @@ def save_scalar_corrections(data: Any, stages: list[list[dict]], n_stages: int) 
     """Shared additive scalar diagnostics; legacy root slots retain their original layout."""
     selected = np.asarray([[stage['r'] for stage in row] for row in stages]).reshape(-1, n_stages)
     data.create_dataset('stages/r', data=selected)
-    capacity = 2 if n_stages == 4 else 1
+    capacity = {4: 2, 7: 3}.get(n_stages, 1)
     correction_counts = np.zeros((len(stages), n_stages), dtype=int)
     correction_values = np.full((*correction_counts.shape, capacity), np.nan)
     predictors = np.full(correction_counts.shape, np.nan)
@@ -103,7 +103,7 @@ def save_scalar_corrections(data: Any, stages: list[list[dict]], n_stages: int) 
 def save_result(path: Path, result: "Result", metrics: dict, n_stages: int = 2, *,
                 n_roots: int | None = None, pressure_semantics: str | None = None,
                 include_stage_pressure: bool = True) -> None:
-    if n_roots is None: n_roots = {1: 1, 2: 3, 4: 5}[n_stages]
+    if n_roots is None: n_roots = {1: 1, 2: 3, 3: 3, 4: 5, 7: 7}[n_stages]
     temporary=path.with_suffix('.tmp')
     with h5py.File(temporary,'w') as data:
         data.attrs['schema_version']=1

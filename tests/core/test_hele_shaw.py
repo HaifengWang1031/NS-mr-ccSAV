@@ -6,7 +6,7 @@ from skfem import MeshTri
 from solver.fem import MeshSpace, OpenFlowModel
 from solver.fem.darcy import solve_darcy
 from solver.fem.hele_shaw import HeleShawModel
-from solver.schemes.registry import SCHEMES, make_scheme
+from solver.schemes.registry import SCHEMES, make_scheme, scheme_info
 
 
 def channel(ny=12):
@@ -98,7 +98,7 @@ def test_gmsh_airfoil_has_one_hole_and_saved_boundary_topology():
     assert len(mesh.boundaries['airfoil']) >= 32
 
 
-@pytest.mark.parametrize('scheme,order', [(s, 1 if s.startswith('imex') else 3 if s.startswith('sdirk3') else 2)
+@pytest.mark.parametrize('scheme,order', [(s, scheme_info(s).order)
                                         for s in SCHEMES])
 def test_time_refinement_of_forced_inertial_brinkman_with_known_exact_state(scheme, order):
     from solver.integrate import integrate, step_sizes

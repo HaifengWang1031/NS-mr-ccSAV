@@ -199,7 +199,8 @@ class _LegendreFields:
             result = []
             for v, p, (residual, continuity, valid), physical in zip(velocity, pressure, metrics.get(), norms, strict=True):
                 if not valid or not np.isfinite(physical):
-                    raise RuntimeError(f'CUDA spectral Stokes residual={residual:.3e}, continuity={continuity:.3e}')
+                    raise RuntimeError(f'CUDA spectral Stokes residual={residual:.3e}, '
+                                       f'constraint={continuity:.3e}, physical_divergence={physical:.3e}')
                 result.append(DeviceSolution(v, p, float(residual), float(physical)))
             return result
 

@@ -108,7 +108,9 @@ def read_run(folder: Path) -> LidRun:
     if (cfg['lid'] != '16*x^2*(1-x)^2'
             or cfg['wall'] != 'prescribed normal flux and natural lab Ez=0'
             or cfg['initial'] != 'steady velocity lift and uniform vertical magnetic field'
-            or cfg['scheme'] != 'sdirk3_mrsav' or cfg.get('force') is not None):
+            or cfg['scheme'] not in ('sdirk3_mrsav', 'sdirk3_4t_mrsav', 'sdirk3_7m_mrsav')
+            or (cfg['backend'] == 'cuda' and cfg['scheme'] != 'sdirk3_mrsav')
+            or cfg.get('force') is not None):
         raise ValueError(f'Unsupported lid experiment in {folder}')
     controls = tuple(cfg[k] for k in ('re', 'rm', 'b', 'scheme', 'gamma', 'r0', 'initial', 'wall',
                                       'backend', 'linear_solver', 'tolerance', 'phase'))

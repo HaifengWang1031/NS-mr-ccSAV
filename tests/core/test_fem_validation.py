@@ -1,4 +1,4 @@
-"""Six shared formats at the FEM Model/step/integrate seam, not a PDE order proof."""
+"""All shared formats at the FEM Model/step/integrate seam, not a PDE order proof."""
 from math import fsum
 
 import numpy as np
@@ -34,19 +34,26 @@ def test_exponential_semidiscrete_temporal_refinement(name: str) -> None:
     scheme = make_scheme(name, gamma=1.)
     errors = []
     scalar_errors = []
-    for count in (16, 32, 64):
+    # The auxiliary variable can cross zero on coarse grids. Retain the
+    # original levels and extend both seven-stage SAV variants by one halving.
+    meta = scheme_info(name)
+    seven_sav = meta.n_stages == 7 and meta.n_corrections > 0
+    levels = (16, 32, 64, 128) if seven_sav else (16, 32, 64)
+    for count in levels:
         result = integrate(model, scheme, model.state(0., velocity), [.4/count]*count)
         assert result.status == 'complete', result.error
         difference = model.vector(result.final)-np.exp(.4)*velocity
         errors.append(np.sqrt(model.inner(difference, difference)))
         scalar_errors.append(abs(result.final.r))
     rates = np.log2(np.array(errors[:-1])/errors[1:])
-    if not name.endswith('mrsav'):
+    if not name.endswith('mrsav') or seven_sav:
         order = scheme_info(name).order
         assert np.all((order-.3 < rates) & (rates < order+.3)), (errors, rates)
-    else:
+    if name.endswith('mrsav'):
         assert errors[-1] < errors[0]/2, errors
         assert scalar_errors[-1] < scalar_errors[0], scalar_errors
+        if seven_sav:
+            assert scalar_errors[-1] < scalar_errors[-2]/3, scalar_errors
     # Frozen initial data cannot pass even the loosest first-order error gate.
     frozen_error = (np.exp(.4)-1)*np.sqrt(model.inner(velocity, velocity))
     assert errors[-1] < .01 < frozen_error

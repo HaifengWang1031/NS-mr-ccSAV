@@ -1,6 +1,6 @@
 # NS-mr-ccSAV
 
-**二维不可压 Navier–Stokes 方程的 Python 求解器**，提供五类空间离散、六种时间格式和可选的单卡 CUDA 后端。固定网格与初值后，只需切换格式名，就能对照普通格式与 mr-ccSAV 的速度误差、散度和计算成本。
+**二维不可压 Navier–Stokes 方程的 Python 求解器**，提供五类空间离散、八对时间格式和可选的单卡 CUDA 后端。固定网格与初值后，只需切换格式名，就能对照普通格式与 mr-ccSAV 的速度误差、散度和计算成本。
 
 [快速开始](#环境与首个计算) · [选择空间离散](#当前算法与支持范围) · [时间推进](#时间推进) · [CUDA](#可选-cuda-后端) · [性能对照](#性能对照) · [开发与验证](#验证与阅读)
 
@@ -57,7 +57,7 @@ uv run --locked python - <<'PY'
 import numpy as np
 from solver.fourier import FourierModel, FourierSpace
 from solver.integrate import integrate
-from solver.schemes.registry import make_scheme
+from solver.schemes import make_default_scheme
 
 s = FourierSpace(32, 32)
 nu = 0.1
@@ -66,7 +66,7 @@ u0 = np.sin(s.x) * np.cos(s.y)
 v0 = -np.cos(s.x) * np.sin(s.y)
 initial = model.state(0., s.velocity(u0, v0))
 
-result = integrate(model, make_scheme("sdirk3_mrsav"), initial, [0.05] * 10)
+result = integrate(model, make_default_scheme(3), initial, [0.05] * 10)
 assert result.status == "complete", result.error
 final = result.final
 decay = np.exp(-2 * nu * final.t)
@@ -79,10 +79,10 @@ PY
 本机一次运行的输出如下，浮点末位会随平台变化。
 
 ```text
-t = 0.50   max error = 3.52e-10   max div = 5.90e-32
+t = 0.50   max error = 3.52e-10   max div = 6.37e-32
 ```
 
-`max error` 是各网格点速度误差的欧氏长度最大值，`max div` 是物理散度的最大绝对值。把 `sdirk3_mrsav` 换为 `sdirk3`，即可在同一网格和步长下对照普通三阶格式。
+`max error` 是各网格点速度误差的欧氏长度最大值，`max div` 是物理散度的最大绝对值。把 `make_default_scheme(3)` 换为 `make_default_scheme(3, sav=False)`，即可在同一网格和步长下对照普通三阶格式。
 
 ## 当前算法与支持范围
 
@@ -109,21 +109,27 @@ t = 0.50   max error = 3.52e-10   max div = 5.90e-32
 ## 时间推进
 
 [格式注册表](solver/schemes/registry.py)中每个系列都有普通版和 mr-ccSAV 版。配置名沿用 `_mrsav` 后缀。
+[CPU 默认系数与验证](docs/sdirk-defaults.md)按同一总阶段数比较场误差。新任务可用 `make_default_scheme(order=3, gamma=1000.)`，并把返回的 `scheme.name` 记进配置。复算用 `make_scheme(saved_name, gamma)`。旧名称始终指向原表。
 
 | 速度设计阶 | 普通版 | mr-ccSAV 版 | 阶段数 | SAV 校正次数 / 阶段 | 步长 |
 | ---: | --- | --- | ---: | ---: | --- |
 | 1 | `imex_euler` | `imex_euler_mrsav` | 1 | 1 | 固定、给定序列 |
+| 2 | `sdirk2_3e` | `sdirk2_3e_mrsav` | 3 | 1 | CPU 默认，另支持 I / PI |
+| 3 | `sdirk3_4t` | `sdirk3_4t_mrsav` | 4 | 2 | CPU 默认，另支持 I / PI |
+| 3 | `sdirk3_7m` | `sdirk3_7m_mrsav` | 7 | 2 | CPU 备选，另支持 I / PI |
+| 4 | `sdirk74_mom` | `sdirk74_mom_mrsav` | 7 | 3 | CPU 默认，另支持 I / PI |
 | 2 | `sdirk2` | `sdirk2_mrsav` | 2 | 1 | 另支持 I / PI 自适应 |
 | 3 | `sdirk3` | `sdirk3_mrsav` | 4 | 2 | 另支持 I / PI 自适应 |
+| 4 | `sdirk74` | `sdirk74_mrsav` | 7 | 3 | 固定、给定序列（CPU） |
 
 求解不可压 NS 方程时，速度与压力在同一个移位 Stokes 系统中耦合。普通版每阶段求解一个右端，mr-ccSAV 版求解两个共用矩阵的右端。两个响应算好后，[冻结因子标量校正](docs/adr/0002-fixed-sav-corrections.md)只更新标量，随后组合速度与压力并检查阶段方程。
 
-- **自适应**用 [`integrate_adaptive`](solver/adaptivity/README.md)。SDIRK2 设置 `estimator_order=2`，SDIRK3 使用默认值 3。局部容差不能直接当作全局误差上界。
+- **自适应**用 [`integrate_adaptive`](solver/adaptivity/README.md)。从 `scheme_info(scheme.name).estimator_order` 读取场控制阶数。二、三阶分别取 2、3，新四阶取 4，返回 `None` 的格式只用固定或给定步长。局部容差不能直接当作全局误差上界。
 - **压力**按阶段增量乘子解释。速度的设计阶数不能直接用于端点物理压力。各模型实际验证过的组合见[验证记录](docs/validation.md)。
 
 ## 可选 CUDA 后端
 
-单卡 CUDA 使用 FP64 和共享的 `SDIRK3MRSAV`，支持固定步长、给定步长序列和自适应推进。模型显式上传初态、下载结果。设备不可用时会报错。
+单卡 CUDA 使用 FP64 和原四阶段 `SDIRK3MRSAV`（`sdirk3_mrsav`），支持固定步长、给定步长序列和自适应推进。模型显式上传初态、下载结果。设备不可用时会报错。
 
 **先选空间方法，再选设备。** 五个包都提供 `create_model`，默认使用 CPU。下面用同一网格和黏性系数分别构造模型。只有最后一行需要 CUDA 环境。
 

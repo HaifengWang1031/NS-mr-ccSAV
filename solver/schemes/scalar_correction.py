@@ -29,12 +29,14 @@ class ScalarCorrection:
 
 
 def _correction_count(order: int) -> int:
-    return 2 if order == 3 else 1
+    return max(1, order-1)
 
 
 def _frozen_terms(z: Any, dt: float, d: float, beta: Any, order: int) -> tuple[Any, Any, Any]:
     """Arithmetic only: works on host numbers or resident scalar operands."""
     factor = 1. if order == 1 else (1+z if order == 2 else 1+z+z*z)
+    if order == 4:
+        factor = factor + z*z*z
     beta_term = dt*dt*factor*factor*beta
     return factor, beta_term, d+beta_term
 
@@ -54,13 +56,13 @@ def _negative_response_limit(scale: Any) -> Any:
 
 def solve_scalar_stage(predictor: float, dt: float, d: float, rhs: float,
                        alpha: float, beta: float, *, order: int) -> ScalarCorrection:
-    """Apply the frozen update once for orders 1 and 2, twice for order 3.
+    """Apply the frozen update once for orders 1 and 2, twice for order 3, three times for order 4.
 
     The returned factor is evaluated at the penultimate iterate. Reuse it in
     velocity, pressure and scalar residuals, including any known lifting work.
     """
-    if order not in (1, 2, 3):
-        raise ValueError('SAV order must be 1, 2 or 3')
+    if order not in (1, 2, 3, 4):
+        raise ValueError('SAV order must be 1, 2, 3 or 4')
     if not np.isfinite([predictor, dt, d, rhs]).all() or dt <= 0 or d <= 0:
         raise ValueError('Invalid frozen SAV scalar inputs')
     # Response pairings can overflow during a trial. Let adaptivity retry it.

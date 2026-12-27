@@ -30,7 +30,7 @@ class IController:
             raise ValueError('Invalid step bounds')
         if self.max_rejections < 0 or self.max_steps <= 0:
             raise ValueError('Invalid trial limits')
-        if type(self.estimator_order) is not int or self.estimator_order < 2:
+        if type(self.estimator_order) is not int or self.estimator_order < 1:
             raise ValueError('Invalid estimator order')
 
     def accepted_factor(self, error: float, previous_error: float | None) -> float:
@@ -70,14 +70,19 @@ class ScalarErrorControl:
 
     This controls the first-order auxiliary update, whose local defect is O(h^2).
     It does not impose an absolute bound on the accumulated scalar error |r|.
+    ``estimator_order`` is the power used by the step-control law; the default
+    remains 2 for compatibility with existing trajectories.
     """
     atol: float
     gamma: float
+    estimator_order: int = 2
 
     def __post_init__(self) -> None:
         if not np.isfinite([self.atol, self.gamma]).all() or self.atol <= 0 \
                 or self.gamma < 0:
             raise ValueError('Invalid scalar error controls')
+        if type(self.estimator_order) is not int or self.estimator_order < 1:
+            raise ValueError('Invalid scalar estimator order')
 
     def defect(self, old_r: float, trial_r: float, step: float) -> float:
         return float(trial_r-np.exp(-self.gamma*step)*old_r)
@@ -85,12 +90,22 @@ class ScalarErrorControl:
 
 @dataclass(frozen=True)
 class ScalarAmplitudeControl:
-    """Bound the absolute trial endpoint scalar, not its local defect."""
+    """Bound the absolute trial endpoint scalar, not its local defect.
+
+    ``estimator_order`` configures the power in the step-control law. The
+    default 2 preserves existing amplitude-controlled trajectories; a caller
+    may explicitly select another positive integer, such as 1 for E_r**(-1).
+    This setting describes the control law rather than an asymptotic order
+    of the endpoint-amplitude indicator.
+    """
     atol: float
+    estimator_order: int = 2
 
     def __post_init__(self) -> None:
         if not isfinite(self.atol) or self.atol <= 0:
             raise ValueError('Scalar amplitude tolerance must be finite and positive')
+        if type(self.estimator_order) is not int or self.estimator_order < 1:
+            raise ValueError('Invalid scalar estimator order')
 
 
 @dataclass(frozen=True)

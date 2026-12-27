@@ -110,7 +110,9 @@ class TrialEvaluator(Generic[_ModelT]):
                  initial_diagnostic: dict[str, float]) -> None:
         self.model, self.scheme = model, scheme
         self.controller, self.scalar = policy.controller, policy.scalar
-        self.scalar_controller = replace(self.controller, estimator_order=2) if self.scalar is not None else None
+        self.scalar_controller = replace(
+            self.controller, estimator_order=self.scalar.estimator_order
+        ) if self.scalar is not None else None
         self.norm, self.force_floor = policy.norm, policy.force_floor
         self.rate: Callable[[dict[str, float]], float] | None
         self.limit, self.rate = policy.cfl if policy.cfl is not None else (float('inf'), None)
@@ -189,13 +191,15 @@ class TrialEvaluator(Generic[_ModelT]):
             return factor
 
         # Rejection uses only the present I estimate, even for a PI controller.
-        factor = min(IController.accepted_factor(velocity, attempt.error_u, None), .8)
+        # Keep the overall cap in this central expression so every component is
+        # bounded by the same 0.8 retry limit.
+        factors = [.8, IController.accepted_factor(velocity, attempt.error_u, None)]
         if scalar is not None:
             error_r = attempt.error_r if isfinite(attempt.error_r) else float('inf')
-            factor = min(factor, IController.accepted_factor(scalar, error_r, None))
+            factors.append(IController.accepted_factor(scalar, error_r, None))
         if attempt.reason == 'cfl_exceeded' and attempt.cfl is not None:
-            factor = min(factor, velocity.safety*(self.limit/attempt.cfl))
-        return factor
+            factors.append(velocity.safety*(self.limit/attempt.cfl))
+        return min(factors)
 
     def retry(self, attempt: Attempt, rejections: int) -> float | None:
         if rejections > self.controller.max_rejections:

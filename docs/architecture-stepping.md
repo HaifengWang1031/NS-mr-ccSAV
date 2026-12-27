@@ -4,16 +4,29 @@
 
 ## 时间推进、状态与线性求解
 
-六种时间格式按阶数组成三对。`imex_euler/imex_euler_mrsav` 是一阶单阶段，
-`sdirk2/sdirk2_mrsav` 是二阶两阶段，`sdirk3/sdirk3_mrsav` 是三阶四阶段。
+[新任务默认值](sdirk-defaults.md)从 `default_scheme_name(order, sav=True)` 获得。新 CPU 计算可直接调用
+`make_default_scheme`。一阶沿用 `imex_euler`，二、三、四阶分别用 `sdirk2_3e`、`sdirk3_4t`、
+`sdirk74_mom`，三阶另可选 `sdirk3_7m`。校正版均加 `_mrsav`。
+原 `sdirk2`、`sdirk3`、`sdirk74` 及其校正版继续按原系数推进，保留同一配置的可复算性。
+CUDA 驻留路径只用原 `sdirk3_mrsav`，新表不进入该设备协议。
+[CPU 阶段循环](../solver/schemes/_sdirk_step.py)把对角移位提到循环外。逐阶段取显式载荷，
+可写的数组外力在后续回调前保留副本。嵌入低阶场按节点累加，无需额外求解。
 矩形 MAC、通道 MAC、Legendre、双周期 Fourier、Fourier–Legendre 和 FEM 各自支持的组合
 见[项目总览](../README.md#当前算法与支持范围)。
-六格式均支持固定/给定步长，四种 SDIRK 格式支持嵌入式 I/PI。Euler 尚无自适应估计器。
-`DEFAULT_SCHEMES` 的四种研究默认值不是全部格式清单。共同推进能力与实验入口允许的
+八对格式均支持固定或给定步长。二、三阶及新四阶共六对有嵌入估计。Euler 和原四阶没有该估计。
+`DEFAULT_SCHEMES` 保留二、三阶两对研究默认值，原选择在 `LEGACY_DEFAULT_SCHEMES`。共同推进能力与实验入口允许的
 配置分别描述：例如通用 MAC 固定步 runner 使用 direct。楔腔入口可选六格式固定步，
 默认 SDIRK2-mr-ccSAV，未开放自适应或给定步长序列。
 FEM 的 Brinkman/Hele–Shaw 是物理模型扩展，Darcy 是独立标量参照。Riesz/弱载荷是动量
 表示选择，均不另计为空间离散或时间格式。可选后端的实测资格见各后端文档。
+
+[IMEX–SDIRK(7,4) 系数](../solver/schemes/sdirk74_coefficients.py) 取自
+`IMEX-RK-mr-ccSAV.pdf` 附录 A.2。节点 `C` 含输入点，隐式表 `A` 从第 1 列开始，
+显式表 `AHAT` 从第 0 列开始。逐行做有理数差分后得到增量表 `D` 和 `DHAT`，
+最后转换为双精度。[系数测试](../tests/core/test_sdirk74_coefficients.py) 核对共同节点、
+四阶显隐耦合条件和强制性下界。[七阶段推进器](../solver/schemes/sdirk74.py) 的普通版在每个阶段直接求解，
+校正版以先前阶段标量为初值，采用 $P_3(z)=1+z+z^2+z^3$ 做三次冻结校正。
+场恢复与标量残差均使用第二次迭代处的因子和第三次迭代得到的标量。
 
 ## 如何跟读一个时间步
 
@@ -39,6 +52,15 @@ FEM 的 Brinkman/Hele–Shaw 是物理模型扩展，Darcy 是独立标量参照
 [`control.py`](../solver/adaptivity/control.py) 定义 I/PI 因子、两种标量控制和 `AdaptiveContinuation`。
 旧的 `solver.adaptivity.controller` 导入仍可使用。
 
+场控制器的 `estimator_order` 来自时间格式的嵌入估计阶。
+`ScalarErrorControl` 与 `ScalarAmplitudeControl` 各自显式拥有步长律采用的
+`estimator_order`，默认值均为 2，保留旧调用及旧轨迹的因子数值。
+`TrialEvaluator` 只为标量控制复制控制器的安全系数、倍率范围和 I/PI 类型，
+并从标量控制对象读取阶数，不再把阶数暗中固定为 2。局部缺陷的渐近阶仍为 2；
+幅值控制的阶数是所选控制律的幂次，不表示局部误差阶。拒绝试步时各分量只用当前
+误差的 I 因子，整体倍率上限 0.8 集中在同一处计算。接受历史 `previous_r` 仍表示
+上一接受节点的归一化标量 `error_r`，幅值控制下即 `|r|/atol`。
+
 | 时点 | 负责代码 | 此时可见的状态 |
 | --- | --- | --- |
 | 选择步长 | [OutputSchedule.select](../solver/adaptivity/_schedule.py) | 处理终点、严格快照和最小步长 |
@@ -61,13 +83,13 @@ FEM 的 Brinkman/Hele–Shaw 是物理模型扩展，Darcy 是独立标量参照
 ## 共享固定次数标量校正与记录
 
 各 SAV 格式负责构造自己的阶段右端和预测值。[StageEquation](../solver/schemes/_sav_stage.py)
-保存已知系数，并定义速度、压力和标量残差的恢复公式。CPU 三种格式共用 `solve_sav_stage`，
+保存已知系数，并定义速度、压力和标量残差的恢复公式。CPU 四种校正格式共用 `solve_sav_stage`，
 其中两列响应共享同一移位矩阵。动量表示负责质量与边界提升配对，三阶可选融合计算保持原有顺序。
 
-[标量校正](../solver/schemes/scalar_correction.py) 定义公共标量商和各阶每阶段固定的 1、1、2 次校正。
+[标量校正](../solver/schemes/scalar_correction.py) 定义公共标量商和各阶每阶段固定的 1、1、2、3 次校正。
 速度、压力和残差使用倒数第二次迭代处的冻结因子与最终标量值。
 试步中响应内积溢出会触发数值拒步，非法格式参数仍作为输入错误报告。
-registry的n_corrections对普通格式为0、SAV为1/1/2。n_roots保留历史存储预留容量。
+registry的n_corrections对普通格式为0、SAV为1/1/2/3。n_roots保留历史存储预留容量。
 
 run_support/records.py的save_scalar_corrections共用写入附加标量诊断。公共save_result
 与楔腔独立循环都调用它。Molenaar流式布局另有同接受步对齐的scalar_corrections数据集，
@@ -79,7 +101,7 @@ stage_diagnostics由固定与自适应推进器共用。当前candidates/root_re
 
 公共HDF5保留schema_version=1并增添scalar_solver、stages/r和
 corrections/count/values/predictor/frozen_factor。
-scalar_solver为fixed_count_frozen_factor时，count必须按阶数为1/1/2，
+scalar_solver为fixed_count_frozen_factor时，count必须按阶数为1/1/2/3，
 values末值等于阶段r，冻结因子对应倒数第二次迭代值。unused位置填NaN。
 普通格式scalar_solver为none、count为0。FEM及复用其校验的圆柱/Hele–Shaw读取器
 验证次数、有限性、填充、末值及冻结因子一致性。

@@ -6,7 +6,7 @@ from solver.schemes.registry import SCHEMES, make_scheme as scheme
 from solver.adaptivity import IController, PIController, ScalarErrorControl, integrate_adaptive
 from solver.fourier import FourierModel, FourierSpace
 from solver.integrate import integrate
-from solver.schemes.registry import DEFAULT_SCHEMES, scheme_info
+from solver.schemes.registry import DEFAULT_SCHEMES, LEGACY_DEFAULT_SCHEMES, scheme_info
 
 
 def setup():
@@ -38,11 +38,11 @@ def test_nonlinear_mms_velocity_order_and_stage_equations(name):
     assert variable.status == 'complete', variable.error
 
 
-@pytest.mark.parametrize('name', DEFAULT_SCHEMES)
+@pytest.mark.parametrize('name', DEFAULT_SCHEMES+LEGACY_DEFAULT_SCHEMES)
 @pytest.mark.parametrize('controller_type', [IController, PIController])
 def test_adaptive_rejection_and_independent_physical_norm(name, controller_type):
     model, initial, ref = setup()
-    c = controller_type(atol=1e-8, rtol=2e-5, estimator_order=2 if name.startswith('sdirk2') else 3)
+    c = controller_type(atol=1e-8, rtol=2e-5, estimator_order=scheme_info(name).estimator_order)
     states = []
     options = dict(controller=c, snapshots=[0., .13, .3])
     first = integrate_adaptive(model, scheme(name), initial, .3, .25, on_accept=states.append, **options)
@@ -68,10 +68,10 @@ def test_mean_evolution_small_terminal_step_and_joint_scalar_control():
     force = s.velocity(np.ones(s.shape), np.full(s.shape, 2.))
     model = FourierModel(s, .1, force=lambda t: force)
     initial = model.state(0., s.velocity(np.full(s.shape, .3), np.full(s.shape, -.2)))
-    for name in DEFAULT_SCHEMES:
+    for name in DEFAULT_SCHEMES+LEGACY_DEFAULT_SCHEMES:
         result = integrate_adaptive(model, scheme(name), initial, .021, .02,
                                     controller=IController(atol=1e-4, rtol=0., min_step=.01,
-                                                           max_step=.02, estimator_order=2 if name.startswith('sdirk2') else 3))
+                                                           max_step=.02, estimator_order=scheme_info(name).estimator_order))
         assert result.status == 'complete', result.error
         assert result.final.t == .021 and np.diff(result.times)[-1] < .01
         np.testing.assert_allclose(result.final.u, .321, atol=1e-14)
@@ -106,7 +106,10 @@ def test_gradient_force_reaches_stage_pressure_without_driving_velocity(name):
     p = s.to_spectral(np.cos(s.x)*np.sin(s.y))
     model = FourierModel(s, .1, force=lambda t: s.gradient(p))
     trial = scheme(name).step(model, model.state(0., model.zero_velocity()), .01)
-    diagonal = 1. if scheme_info(name).order == 1 else ETA if name.startswith('sdirk2') else .25
+    # Independent first-stage weights. The order alone no longer fixes the diagonal.
+    diagonal = {'imex_euler': 1., 'sdirk2': ETA, 'sdirk2_3e': .2182640400294284,
+                'sdirk3': .25, 'sdirk3_4t': .25, 'sdirk3_7m': .0914375581711,
+                'sdirk74': 1/14, 'sdirk74_mom': 1/14}[name.removesuffix('_mrsav')]
     np.testing.assert_allclose(trial.state.u, 0., atol=1e-14)
     np.testing.assert_allclose(trial.state.v, 0., atol=1e-14)
     np.testing.assert_allclose(trial.stages[0].pressure, diagonal*np.cos(s.x)*np.sin(s.y), atol=1e-14)

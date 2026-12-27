@@ -23,11 +23,12 @@ import numpy as np
 
 from run_support.source import benchmark_provenance, digest
 from solver.integrate import Result, integrate
-from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
+from solver.schemes import default_scheme_name, make_scheme
 from solver.spectral.assembly import Array, Space
 from solver.spectral.mhd_lid import LegendreMHDLid
 
 ROOT = Path('runs/legendre_mhd_lid')
+CPU_SCHEMES = (default_scheme_name(3), 'sdirk3_mrsav', 'sdirk3_7m_mrsav')
 METRICS = ('residual', 'scalar_residual', 'divergence_inf', 'continuity_residual')
 
 
@@ -44,7 +45,7 @@ class Config:
     b: float = .1
     gamma: float = 1.
     r0: float = 0.
-    scheme: str = 'sdirk3_mrsav'
+    scheme: str = 'auto'
     tolerance: float = 1.e-10
     lid: str = '16*x^2*(1-x)^2'
     initial: str = 'steady velocity lift and uniform vertical magnetic field'
@@ -55,6 +56,13 @@ class Config:
     max_scalar: float = .05
     max_energy: float = 1.
     max_speed: float = 3.
+
+    def __post_init__(self) -> None:
+        if self.scheme == 'auto':
+            name = default_scheme_name(3) if self.backend == 'cpu' else 'sdirk3_mrsav'
+            object.__setattr__(self, 'scheme', name)
+        if self.scheme not in CPU_SCHEMES or (self.backend == 'cuda' and self.scheme != 'sdirk3_mrsav'):
+            raise ValueError('CPU supports the three SDIRK3 SAV pairs. CUDA requires sdirk3_mrsav.')
 
     def grid(self) -> tuple[list[int], set[int]]:
         if (self.n < 6 or not all(isfinite(v) and v > 0 for v in
@@ -117,7 +125,7 @@ def _sample(model: Any, state: Any, cfg: Config) -> tuple[Array, float, float]:
 
 def _advance(folder: Path, cfg: Config, model: Any, info: dict[str, Any]) -> None:
     boundaries, save = cfg.grid()
-    scheme = SDIRK3MRSAV(cfg.gamma)
+    scheme = make_scheme(cfg.scheme, cfg.gamma)
     z = np.zeros(3*cfg.n**2)
     state = model.state(0., z, cfg.r0)
     frames, times, scalars = [z], [0.], [cfg.r0]
@@ -198,10 +206,14 @@ def main() -> None:
     parser.add_argument('--end', type=float, default=.2)
     parser.add_argument('--phase', choices=('screen', 'production'), default='screen')
     parser.add_argument('--backend', choices=('cpu', 'cuda'), default='cuda')
+    parser.add_argument('--scheme', choices=('auto', *CPU_SCHEMES), default='auto',
+                        help='CPU uses the current third-order default. CUDA requires sdirk3_mrsav.')
     args = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', args.run_id):
         parser.error('Please use a simple run ID')
-    compute(ROOT/args.run_id, Config(args.n, args.dt, args.end, args.phase, args.backend))
+    if args.backend == 'cuda' and args.scheme not in ('auto', 'sdirk3_mrsav'):
+        parser.error('CUDA requires sdirk3_mrsav')
+    compute(ROOT/args.run_id, Config(args.n, args.dt, args.end, args.phase, args.backend, scheme=args.scheme))
 
 
 if __name__ == '__main__':

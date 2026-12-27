@@ -1,8 +1,10 @@
 """Incompressible resistive MHD on a nonperiodic rectangle in Alfvén units.
 
 Use clamped curls for no-slip velocity and Dirichlet curls for magnetic flux.
-The packed unknown is [u, v, a] with B=(a_y,-a_x). The conducting condition
-B.n=0 is essential and j=0 is natural in the magnetic curl-curl form.
+The packed unknown is [u, v, a] with B=(a_y,-a_x) plus an optional uniform
+background field. The conducting condition B.n=0 holds for the perturbation
+(the total normal flux is unchanged by a uniform field); j=0 is natural in the
+magnetic curl-curl form.
 """
 from __future__ import annotations
 
@@ -54,10 +56,14 @@ class LegendreMHD:
 
     def __init__(self, space: Space, nu: float, eta: float, *,
                  force: Callable[[float], Array] | None = None,
-                 linear_solver: str = 'direct', tolerance: float = 1e-10) -> None:
+                 linear_solver: str = 'direct', tolerance: float = 1e-10,
+                 background_bx: float = 0., background_by: float = 0.) -> None:
         if not all(_finite(v) and v > 0. for v in (nu, eta)):
             raise ValueError('Expected finite positive viscosity and magnetic diffusivity')
+        if not all(_finite(v) for v in (background_bx, background_by)):
+            raise ValueError('Expected finite uniform background magnetic field')
         self.space, self.nu, self.eta = space, float(nu), float(eta)
+        self.background_bx, self.background_by = float(background_bx), float(background_by)
         self.stokes = SolenoidalStokes(space, linear_solver=linear_solver, tolerance=tolerance)
         self.pressure = PressureRecovery(space)
         self.n = n = space.size
@@ -129,12 +135,15 @@ class LegendreMHD:
 
     def sample(self, z: Array) -> tuple[Array, ...]:
         """Return u, v, Bx, By, vorticity and current at model.x, model.y."""
-        return reconstruct(z, self.X, self.Y)
+        u, v, bx, by, omega, j = reconstruct(z, self.X, self.Y)
+        return (u, v, bx+self.background_bx, by+self.background_by, omega, j)
 
     def evaluate(self, state: LegendreMHDState, x: Array, y: Array) -> tuple[Array, ...]:
         """Like sample on arbitrary 1-D physical axes, output indexed [x, y]."""
-        return reconstruct(self.vector(state), Axis.build(self.n, self.space.lx, x),
-                           Axis.build(self.n, self.space.ly, y))
+        u, v, bx, by, omega, j = reconstruct(
+            self.vector(state), Axis.build(self.n, self.space.lx, x),
+            Axis.build(self.n, self.space.ly, y))
+        return (u, v, bx+self.background_bx, by+self.background_by, omega, j)
 
     def load(self, fx: Array | float, fy: Array | float, gx: Array | float, gy: Array | float) -> Array:
         """Test body forces on the model grid with velocity and magnetic test functions."""
@@ -144,14 +153,23 @@ class LegendreMHD:
         return weak_load(self.X, self.Y, self.weight, *(np.broadcast_to(f, self.x.shape) for f in fields))
 
     def project(self, ux: Array | float, uy: Array | float, bx: Array | float, by: Array | float) -> Array:
-        """L2 projection of physical initial data onto both divergence kernels."""
-        return self.solve(self.load(ux, uy, bx, by), mass=1., viscosity=0.).velocity
+        """L2 projection of physical total fields onto both divergence kernels.
+
+        The uniform background is removed before projecting the magnetic
+        perturbation; a constant field is orthogonal to the zero-boundary
+        magnetic curl test space, but subtracting it keeps the operation explicit.
+        """
+        bx_perturbation = np.asarray(bx) - self.background_bx
+        by_perturbation = np.asarray(by) - self.background_by
+        return self.solve(self.load(ux, uy, bx_perturbation, by_perturbation), mass=1., viscosity=0.).velocity
 
     def nonlinear(self, velocity: Array) -> Array:
         return self.nonlinear_with_lifting(velocity)[0]
 
     def nonlinear_with_lifting(self, velocity: Array) -> tuple[Array, float]:
-        fluxes = weighted_fluxes(velocity, self.X, self.Y, self.weight)
+        fluxes = weighted_fluxes(velocity, self.X, self.Y, self.weight,
+                                 background=self.background_by,
+                                 background_x=self.background_bx)
         return project_fluxes(self.X, self.Y, *fluxes), 0.
 
     @staticmethod

@@ -19,6 +19,20 @@
 选择，CUDA 端跟随 CPU 布局。配置、源码清单和[基指纹](../run_support/tearing.py)
 共同约束续算。更换布局时从初值重算，比较时读取普通 Legendre 系数和物理诊断。
 
+[新建 CPU 任务](sdirk-defaults.md)由 [registry](../solver/schemes/registry.py) 按阶选择具体名称。
+[新表](../solver/schemes/sdirk_coefficients.py)从精确分数构造，和原四阶表共用
+[CPU 阶段循环](../solver/schemes/_sdirk_step.py)。新任务、重放和 CUDA 的选择范围见[时间推进](architecture-stepping.md)。
+
+[原 SDIRK(7,4) 的两个 CPU 入口](../solver/schemes/sdirk74.py) 共用原七阶段增量表。
+注册名为 `sdirk74` 和 `sdirk74_mrsav`。后者每阶段复用两列响应，记录三次标量更新。
+[记录层](../run_support/records.py) 为七阶段分配三列校正值，旧格式的布局保持不变。
+本地周期 MHD 验证 `experiments/sdirk74_mhd/` 保存两场，分析从指定批次独立读取。
+
+自适应标量控制各自拥有步长律使用的 `estimator_order`。
+`ScalarErrorControl` 保留二阶局部缺陷语义，`ScalarAmplitudeControl` 默认也取 2
+以兼容已有轨迹，并允许调用方显式选择其他正整数幂次。评估器复用场控制器的
+I/PI 类型和倍率参数，阶数及误差定义仍归标量控制对象所有。
+
 ## 跟读一次三阶 SAV 试步
 
 1. 从 [integrate_adaptive](../solver/adaptivity/controller.py) 进入 `_advance` 主循环。试步失败时
@@ -78,7 +92,7 @@
 
 | 修改对象 | 归属与阅读入口 | 修改时保留的约定 |
 | --- | --- | --- |
-| 时间格式、阶段和标量校正 | [schemes](../solver/schemes/registry.py)、[Model 协议](../solver/model.py)、[数值说明](numerics.md) | 六种格式共用空间模型接口，不在格式中复制 FEM/MAC 专属公式 |
+| 时间格式、阶段和标量校正 | [schemes](../solver/schemes/registry.py)、[Model 协议](../solver/model.py)、[数值说明](numerics.md) | 八对格式共用空间模型接口，不在格式中复制 FEM/MAC 专属公式 |
 | 动量表示或 FEM 对流/SAV 功 | [共同动量 adapter](../solver/momentum.py)、[FEM 弱载荷 adapter](../solver/fem/momentum.py)、[FEM 章节](architecture-spatial.md#fem-物理装配与表示转换) | 物理装配和表示转换分别维护。完整残差与约束检查保留 |
 | MAC 移位 Stokes 后端与线程配置 | [MACOperators](../solver/mac/operators.py)、[TensorStokes](../solver/mac/tensor_stokes.py)、[数值说明](numerics.md#空间算子与-stokes-求解) | 稀疏直接仍是模型默认。预条件与线程不改变真实 Schur 算子或完整约束 |
 | CUDA 驻留 MAC | [CudaMAC](../solver/mac/cuda/model.py)、[ADR 0003](adr/0003-gpu-resident-mac.md) | 可选 CUDA 依赖、显式全场传输、仅三阶 SAV 设备接口。不改变 CPU 默认路径 |
@@ -106,3 +120,24 @@
 这些文件名是常见归属，不要求每个实验机械地复制整套文件。周期与 Channel 配置目前
 仍在各自 `run.py`。封闭 FEM、圆柱和 Hele–Shaw 有独立 `config.py`。楔腔还保存逐帧
 阶段压力，计算循环有专属实现。
+
+
+## 静壁 Legendre MHD 的固定步 DF-BDF-4
+
+[DFBDF4](../solver/schemes/df_bdf4.py) 接收四个等距的接受态，适用于 CPU 静壁
+LegendreMHD。已有单步注册表与嵌入估计器的接口保持不变。BDFHistory.start 用普通
+SDIRK3 生成前三个时间层，from_states 从时间递增的四个状态重建历史。续算先核对模型、
+步长、外场和代码版本。历史在内部按新到旧排列，Picard 收敛后才返回下一组历史。
+调用方将历史向量视为只读，失败时保留原历史。
+
+[空间载荷](../solver/spectral/mhd_picard.py) 负责外推场、交错对流和电磁耦合。
+按 Qin、Li、Yang（2026）表 1 和式 (3.12)–(3.14)，从外推场出发，两条方程的右端
+均使用前一轮的迭代值。沿用 LegendreMHD.solve 的两套解耦线性系统和完整检查。
+动量方程使用对流形式；速度为零的壁面使分部积分的通量边界项消失。磁场保留扰动磁势和
+自然电流条件，均匀背景仅在总场及其范数中加入一次。两场各自以新迭代的物理场
+$L^2$ 范数平方归一化相邻更新量的平方，取较大值与容差比较。分母为零时，同为零的
+分子对应零比值，否则继续迭代。线性残差与 Picard 更新量独立记录。
+
+本地算例入口为 `experiments/dipole_wall/qin_bdf4/run_qin.py`。入口负责物理参数、
+进度和单份滚动恢复点。求解器不读写运行目录。测试见
+[时间阶与独立求积](../tests/core/test_df_bdf4.py)。

@@ -9,7 +9,7 @@ import pytest
 
 from postprocess.legendre_mhd_lid import compare
 from solver.integrate import integrate
-from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
+from solver.schemes import make_scheme
 from solver.spectral.assembly import Array, Space
 from solver.spectral.mhd_lid import LegendreMHDLid
 from tools.legendre_mhd_lid import Config, compute
@@ -25,12 +25,13 @@ def _model(cfg: Config) -> LegendreMHDLid:
                           linear_solver=cfg.linear_solver)
 
 
-def test_logged_blocks_preserve_the_uninterrupted_trajectory(tmp_path: Path) -> None:
+@pytest.mark.parametrize('name', ['sdirk3_4t_mrsav', 'sdirk3_mrsav', 'sdirk3_7m_mrsav'])
+def test_logged_blocks_preserve_the_uninterrupted_trajectory(tmp_path: Path, name: str) -> None:
     folder = tmp_path/'blocked'
-    compute(folder, CASE)
+    compute(folder, replace(CASE, scheme=name))
     model = _model(CASE)
     initial = model.state(0., np.zeros(3*model.modes))
-    whole = integrate(model, SDIRK3MRSAV(CASE.gamma), initial, [CASE.dt]*6, snapshots=[0., .015, .03])
+    whole = integrate(model, make_scheme(name, CASE.gamma), initial, [CASE.dt]*6, snapshots=[0., .015, .03])
     assert whole.status == 'complete', whole.error
     with np.load(folder/'history.npz') as history:
         np.testing.assert_array_equal(history['time'], whole.times)
@@ -112,3 +113,15 @@ def test_explicit_read_only_report_keeps_screen_runs_separate(
     assert inputs == {p: p.read_bytes() for p in root.glob('*/*')}
     with pytest.raises(FileExistsError):
         report(['one', 'two'], 'comparison', phase='screen', figures=False)
+
+
+def test_cpu_lid_default_is_explicit_and_cannot_mix_with_legacy(tmp_path: Path) -> None:
+    assert CASE.scheme == 'sdirk3_4t_mrsav'
+    assert Config(8, .005, .03, 'screen', 'cuda').scheme == 'sdirk3_mrsav'
+    with pytest.raises(ValueError, match='CUDA'):
+        replace(CASE, backend='cuda')
+    paths = [tmp_path/'new', tmp_path/'legacy']
+    compute(paths[0], CASE)
+    compute(paths[1], replace(CASE, scheme='sdirk3_mrsav', dt=.0025))
+    with pytest.raises(ValueError, match='same solver'):
+        compare(paths)

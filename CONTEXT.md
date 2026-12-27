@@ -132,10 +132,12 @@ max|G−1|>1e-3 判废。见实验 README 与 docs/validation.md。
 新记录明确保存校正值与冻结因子，历史根候选只作兼容读取；旧运行来源与文件不重写。
 这条用户决定取代下文历史记录中的实根枚举/最小模根选择，见docs/adr/0002-fixed-sav-corrections.md。
 
-当前实现六种共享时间格式：IMEX Euler、SDIRK2、SDIRK3 各有普通版与 mr-ccSAV 版，
-分别为一/二/三阶、单/两/四阶段。五类空间离散为无滑移 MAC、Legendre、双周期 Fourier、
-Channel MAC 和 Taylor–Hood P2/P1 FEM。六格式支持固定/给定步长；四种 SDIRK 嵌入格式
-支持 I/PI，自适应标量控制与可选后端由各实验入口限定。Euler 尚无自适应估计器。
+当前注册八对时间格式，均有普通版与 mr-ccSAV 版。
+[CPU 新任务默认](docs/sdirk-defaults.md)按一至四阶选用一、三、四、七个阶段。另保留七阶段三阶备选及全部旧名。
+既有 CUDA 驻留三阶入口仍用 `sdirk3_mrsav`。四阶校正版每阶段做三次冻结校正，采用三次多项式。
+五类空间离散为无滑移 MAC、Legendre、双周期 Fourier、
+Channel MAC 和 Taylor–Hood P2/P1 FEM。全部格式支持固定或给定步长。二、三阶及新四阶格式提供 I/PI 的场嵌入估计。
+自适应标量控制与可选后端由各实验入口限定。Euler 和原 `sdirk74` 这两对没有嵌入估计器。
 完整清单见 [README](README.md#当前算法与支持范围)，模块归属见
 [architecture](docs/architecture.md)，控制规则见[自适应说明](solver/adaptivity/README.md)。
 

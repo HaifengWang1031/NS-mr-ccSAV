@@ -53,7 +53,7 @@ def _summary(ref: LidRun, data: Row, figures: bool) -> str:
         f"单位方腔，$Re={ref.re:g}$，$Rm={ref.rm:g}$，$B_0=(0,{ref.b:g})$。"
         r"顶盖 $g(x)=16x^2(1-x)^2$，以速度提升与均匀磁场启动。"
         r"四壁法向磁通固定，实验室系 $E_z=0$ 为自然条件。初始顶壁存在电场不相容层。",
-        '', f"{machine}。{cfg['phase']} 阶段，SDIRK3-mr-ccSAV，"
+        '', f"{machine}。{cfg['phase']} 阶段，SDIRK3-mr-ccSAV（`{cfg['scheme']}`），"
         rf"$\gamma={cfg['gamma']:g}$，$r_0={cfg['r0']:g}$，{cfg['linear_solver']}。"
         '计时累计各段积分，含诊断，未计初始化和分段存盘。计时只反映本次资源分配。',
         '', '## 全程记录', '',

@@ -6,7 +6,7 @@ from solver.schemes.registry import SCHEMES, make_scheme as scheme
 from solver.adaptivity import IController, PIController, ScalarErrorControl, integrate_adaptive
 from solver.channel import ChannelGrid, ChannelModel
 from solver.integrate import integrate
-from solver.schemes.registry import DEFAULT_SCHEMES, scheme_info
+from solver.schemes.registry import DEFAULT_SCHEMES, LEGACY_DEFAULT_SCHEMES, scheme_info
 
 
 def setup():
@@ -22,7 +22,11 @@ def test_nonlinear_fixed_grid_orders_full_stages_and_variable_steps(name, gamma)
     model, initial, ref = setup()
     old = initial.u.copy(), initial.v.copy()
     errors = []
-    for n in [40, 80, 160]:
+    target = scheme_info(name).order
+    # At N=160 the fourth-order errors are already about 2e-13.
+    # Test rates on three coarser grids and keep a separate fine error bound.
+    levels = (20, 40, 80, 160) if target == 4 else (40, 80, 160)
+    for n in levels:
         result = integrate(model, scheme(name, gamma), initial, [.4/n]*n)
         assert result.status == 'complete', result.error
         errors.append(model.grid.norm(model.vector(result.final)-ref.exact(result.final.t)))
@@ -30,19 +34,20 @@ def test_nonlinear_fixed_grid_orders_full_stages_and_variable_steps(name, gamma)
         assert max(s['residual'] for step in result.stages for s in step) < 1e-11
         assert max(s['scalar_residual'] for step in result.stages for s in step) < 1e-11
         assert result.final_stages[0].pressure.shape == (10, 12)
-    target = scheme_info(name).order
-    assert min(np.log2(np.array(errors[:-1])/errors[1:])) > target-.1, (name, gamma, errors)
+    if target == 4:
+        assert errors[3] < min(5e-13, errors[2])
+    assert min(np.log2(np.array(errors[:2])/errors[1:3])) > target-.1, (name, gamma, errors)
     variable = integrate(model, scheme(name, gamma), initial, [.01, .02, .01])
     assert variable.status == 'complete', variable.error
     np.testing.assert_array_equal(initial.u, old[0]); np.testing.assert_array_equal(initial.v, old[1])
 
 
-@pytest.mark.parametrize('name', DEFAULT_SCHEMES)
+@pytest.mark.parametrize('name', DEFAULT_SCHEMES+LEGACY_DEFAULT_SCHEMES)
 @pytest.mark.parametrize('controller_type', [IController, PIController])
 def test_adaptive_rejection_physical_norm_callbacks_and_exact_endpoint(name, controller_type):
     model, initial, ref = setup()
     controller = controller_type(atol=1e-9, rtol=1e-6,
-                                 estimator_order=2 if name.startswith('sdirk2') else 3)
+                                 estimator_order=scheme_info(name).estimator_order)
     states = []
     options = dict(controller=controller, snapshots=[0., .13, .3])
     a = integrate_adaptive(model, scheme(name), initial, .3, .25, on_accept=states.append, **options)

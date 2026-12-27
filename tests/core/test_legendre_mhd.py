@@ -144,3 +144,43 @@ def test_shared_schemes_keep_a_gradient_force_at_rest() -> None:
         result = integrate(model, make_scheme(name), initial, [.01, .02])
         assert result.status == 'complete', (name, result.error)
         np.testing.assert_allclose(model.vector(result.final), 0., atol=1.e-12)
+
+
+def test_uniform_background_field_enters_total_rotational_load() -> None:
+    """A uniform imposed field shifts both the Lorentz force and the EMF."""
+    space = Space(11, 1.8, 1.3)
+    bx0, by0 = .23, -.17
+    model = LegendreMHD(space, NU, ETA, linear_solver='woodbury',
+                        background_bx=bx0, background_by=by0)
+    rng = np.random.default_rng(1207)
+    reduced = rng.normal(size=model.stokes.Z.shape[1])
+    uv = model.stokes.Z @ reduced
+    z = np.concatenate((.02*uv, .001*rng.normal(size=model.modes)))
+    x, wx, y, wy = space.nodes(extra=space.size+5)
+    u, v, bx, by, omega, j = model.evaluate(model.state(0., z), x, y)
+    w = np.outer(wx, wy)
+    px, py = space.velocity_values(x, y)
+    basis = np.eye(space.size+2, space.size) - np.eye(space.size+2, space.size, k=-2)
+
+    def second(nodes: Array, length: float) -> Array:
+        derivative = np.polynomial.legendre.legder(basis, 2, scl=2/length)
+        return np.asarray(np.polynomial.legendre.legval(2*nodes/length-1, derivative), dtype=np.float64)
+
+    fx, fy = w*(j*by-omega*v), w*(omega*u-j*bx)
+    emf = w*(u*by-v*bx)
+    expected = np.stack((px @ fx @ py.T, px @ fy @ py.T,
+                         second(x, space.lx) @ emf @ py.T + px @ emf @ second(y, space.ly).T))
+    load, work = model.nonlinear_with_lifting(z)
+    np.testing.assert_allclose(load, expected.ravel(), atol=2e-13, rtol=2e-13)
+    assert work == 0.
+    assert abs(z @ load) < 2e-13
+
+    # A uniform total field alone is an exact stationary state.
+    constant = model.project(0., 0., bx0, by0)
+    np.testing.assert_allclose(constant, 0., atol=1e-14)
+    uniform = model.project(0., 0., bx0, by0)
+    np.testing.assert_allclose(model.nonlinear(uniform), 0., atol=1e-14)
+    _, _, bx_s, by_s, _, _ = model.sample(uniform)
+    np.testing.assert_allclose(bx_s, bx0, atol=1e-14)
+    np.testing.assert_allclose(by_s, by0, atol=1e-14)
+    model.close()

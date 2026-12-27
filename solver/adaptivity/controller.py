@@ -1,4 +1,4 @@
-"""Adaptive SDIRK2(1) and SDIRK3(2) integration and accepted-node publication."""
+"""Adaptive embedded SDIRK integration and accepted-node publication."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import isfinite
@@ -112,9 +112,9 @@ def integrate_adaptive(model: _ModelT, scheme: Scheme[_ModelT], initial: Any, T:
                        cfl_control: CFLControl | None = None,
                        reuse_accepted_vector: bool = False,
                        ) -> AdaptiveResult:
-    """Advance an embedded SDIRK2 or SDIRK3 pair without committing rejected states.
+    """Advance a registered embedded SDIRK pair without committing rejected states.
 
-    Match controller.estimator_order to the scheme (2 or 3). The default is 3.
+    Use scheme_info(name).estimator_order (2, 3 or 4). The controller defaults to 3.
 
     Supply either duration T from initial.t or an absolute end_time, not both.
     Snapshot requests are absolute and map to the nearest accepted node (earlier
@@ -124,8 +124,10 @@ def integrate_adaptive(model: _ModelT, scheme: Scheme[_ModelT], initial: Any, T:
     it still passes the same error and stage checks as every other trial.
     With scalar_control, accept max(E_u,E_r)<=1 and take the smaller component
     step proposal. Velocity and scalar use their own orders and PI histories.
+    The scalar control explicitly owns its step-law estimator_order.
     A scalar amplitude bound is checked even at a forced step floor. Its step
-    factor uses power 2 as a heuristic, not a local error order.
+    factor uses that configured power, which describes the control law rather
+    than a local error order.
     Optional cfl_control is (positive CFL limit, characteristic rate from diagnostics).
     It rejects h*max(old_rate, trial_rate) above the limit, even at a forced floor,
     and limits the next proposal using the controller safety and accepted rate.

@@ -1,4 +1,4 @@
-"""Adaptive time integration for the embedded SDIRK2(1) and SDIRK3(2) pairs."""
+"""Adaptive time integration for registered embedded SDIRK pairs."""
 from .controller import (AdaptiveContinuation, AdaptiveResult, IController, PIController,
                          ScalarAmplitudeControl, ScalarErrorControl, integrate_adaptive)
 

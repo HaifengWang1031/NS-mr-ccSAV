@@ -1,10 +1,10 @@
-# Embedded SDIRK2(1) and SDIRK3(2) I/PI controllers
+# Embedded SDIRK2(1), SDIRK3(2) and SDIRK4(3) I/PI controllers
 
 `integrate_adaptive` uses the shared Model interface for MAC, Legendre, Fourier,
-Channel and FEM. It advances the main endpoint state from any of the four
-embedded SDIRK schemes. All six schemes support fixed/prescribed stepping, but
-`IMEXEuler` and `IMEXEulerMRSAV` return no embedded velocity; neither an Euler
-embedded estimator nor step doubling is implemented. Public callers construct
+Channel and FEM. Its accepted solution comes from the main endpoint state.
+Euler and the original `sdirk74` pair support fixed/prescribed stepping only.
+The [CPU table guide](../../docs/sdirk-defaults.md) lists the other six pairs.
+No step doubling is implemented. Public callers construct
 IController/PIController directly and match the estimator order in the
 [registry](../schemes/registry.py). Optional local experiment configurations use
 `experiments/controllers.py:make_controller` for their own policy/serialization;
@@ -18,9 +18,15 @@ The embedded combinations reuse already computed stages:
 | --- | --- | --- |
 | `SDIRK2`, `SDIRK2MRSAV` | 2/1 | 2 |
 | `SDIRK3`, `SDIRK3MRSAV` | 3/2 | 3 |
+| `sdirk2_3e` with or without `_mrsav` | 2/1 | 2 |
+| `sdirk3_4t` and `sdirk3_7m` with or without `_mrsav` | 3/2 | 3 |
+| `sdirk74_mom` with or without `_mrsav` | 4/3 | 4 |
 
 Here `estimator_order` is the local power of the main-minus-embedded difference,
-not the order of the embedded velocity. With `eta=1-1/sqrt(2)`, SDIRK2 uses
+one higher than the embedded order. Each new CPU pair combines states 0 through
+s-1 with its own exact weights in [the tables](../schemes/_sdirk_exact.py).
+The following two formulas apply only to the legacy pairs.
+With `eta=1-1/sqrt(2)`, SDIRK2 uses
 
 \[
 \bar u^{n+1}=(1-1/\eta)u^n+U_{n,1}/\eta.
@@ -46,31 +52,45 @@ With local power `q=estimator_order`, the default I update is
 PI uses I for its first accepted step, then
 `0.9 * max(E_u,1e-14)**(-0.7/q) * max(previous_E_u,1e-14)**(0.4/q)`
 with the same clips. These factors and the PI exponents/floor are configurable.
-The low-level API defaults to `estimator_order=3`; direct SDIRK2 callers must set
-`estimator_order=2` on their controller.
+The controller defaults to `estimator_order=3`. Pass 2 for the second-order pairs and 4 for `sdirk74_mom`.
 
 ## Optional scalar control
 
-Passing `ScalarErrorControl(atol, gamma)` adds
+Passing `ScalarErrorControl(atol, gamma, estimator_order=2)` adds
 
 \[
 E_r=\frac{|r^{n+1}-e^{-\gamma h}r^n|}{\mathrm{atol}_r},
 \qquad E=\max(E_u,E_r).
 \]
 
-This scalar indicator uses local power 2, its own accepted PI error history, and
-the same configured factor bounds. Velocity and scalar each propose a step factor;
-the driver takes the smaller. The default remains velocity-only control.
+The scalar control owns its step-law power `q_r=estimator_order`, which defaults
+to 2 for compatibility with existing trajectories. Its local defect remains
+second order in the auxiliary update; changing the step-law power does not make
+that defect asymptotically first order. The scalar has its own accepted PI error
+history and uses the controller's configured safety and factor bounds. Velocity
+and scalar each propose a step factor and the driver takes the smaller. The
+default remains velocity-only control.
 Experiment eligibility is local: periodic and Channel expose scalar control for
 `sdirk3_mrsav`; FEM, cylinder and Hele–Shaw accept either adaptive SAV format.
 This defect against `r'=-gamma*r` does not bound accumulated scalar error or `|r|`.
 
-`ScalarAmplitudeControl(atol)` uses `E_r = abs(r_trial)/atol` instead. It bounds
-accepted trial endpoint amplitudes, not stage values or an error against the
-damped scalar equation. A trial above the bound is rejected even at a forced
-step floor. The scalar step factor still uses power 2 as a heuristic, not as
-an error-order claim. Attempts record signed `trial_r` in this mode and leave
-`scalar_defect` unset (`NaN` in memory).
+`ScalarAmplitudeControl(atol, estimator_order=2)` uses
+`E_r = abs(r_trial)/atol` instead. It bounds accepted trial endpoint amplitudes,
+not stage values or an error against the damped scalar equation. A trial above
+the bound is rejected even at a forced step floor. Its explicit step-law power
+`q_r=estimator_order` defaults to 2 for compatibility. A caller may select 1,
+for example, to use `clip(0.9*E_r**(-1), 0.2, 2)`; this describes the chosen
+control law and is not an asymptotic error-order claim. Attempts record signed
+`trial_r` in this mode and leave `scalar_defect` unset (`NaN` in memory).
+
+For either scalar control, let `q_u=controller.estimator_order` and
+`q_r=scalar_control.estimator_order`. The accepted I factor is
+`clip(safety*E**(-1/q), min_factor, max_factor)` separately for field error
+with `q_u` and scalar error with `q_r`. PI uses the same separate powers in its
+history terms. Rejection uses only current-error I factors and computes
+`min(0.8, field_factor, scalar_factor, CFL_factor)` when those components are
+present. `previous_r` is always the last accepted normalized scalar `error_r`;
+resuming therefore requires the same scalar control type, tolerance and order.
 
 ## Acceptance, rejection and output nodes
 

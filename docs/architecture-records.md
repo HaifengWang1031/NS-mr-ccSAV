@@ -11,7 +11,7 @@ flowchart TD
     Run[实验计算入口] --> Config[实验配置与物理设置]
     Config --> Controls[experiments/controllers.py]
     Run --> Driver[固定或自适应共同推进器]
-    Driver --> Schemes[六种时间格式]
+    Driver --> Schemes[注册时间格式]
     Schemes --> Momentum[CPU 阶段动量 adapter]
     Schemes --> Device[CUDA DeviceStage]
     Device --> Resident[设备模型与线性求解器]
@@ -184,7 +184,9 @@ TeX 工具定位及样式/PATH 在异常时恢复，由实际公开渲染/报告
 公共工作流的 `results.h5` 和 `run.log`。专属研究也有 NPZ/JSON 命名空间，以对应家族说明为准。
 公共 HDF5 保存时间/步长、诊断、最终状态、请求/实际快照节点、阶段残差、标量校正诊断和历史根槽。
 
-阶段数和候选容量由 registry 指定：Euler 为 1/1，SDIRK2 为 2/3，SDIRK3 为 4/5。当前所有格式
+按具体方法名从 registry 读取 `n_stages` 和 `n_roots`，写入 `save_result` 时同时传递两个值。
+对应组合有一阶 1/1，二阶 2/3、3/3，三阶 4/5、7/5，四阶 7/7。
+七阶段三阶的校正数组沿用七阶段三列空间，只使用前两列，读取时按 `corrections/count` 取值。当前所有格式
 的实际根计数为零，不使用的候选位置填 NaN。`final/stage_pressure` 是最后接受步的阶段乘子。
 
 FEM 保存实际网格、DOF 映射和完整 P2/P1 系数。压力规范及所需库版本随表示检查。快照中

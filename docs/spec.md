@@ -2,9 +2,8 @@
 
 ## Current capability summary
 
-2026-11-04 confirmed replacement: all three SAV schemes use the common
-fixed-count frozen-factor scalar map, with exactly1/1/2 corrections per stage
-for orders1/2/3. The predictor is the previous stage r (the old node r for the
+All four SAV schemes use the common fixed-count frozen-factor scalar map,
+with 1/1/2/3 corrections per stage for orders 1/2/3/4. The predictor is the previous stage r (the old node r for the
 first stage). Use the penultimate iterate for P and the last iterate for r in
 velocity, pressure, lifting work and frozen-equation residuals. No polynomial
 root selection or Newton iteration remains in the production schemes.
@@ -12,11 +11,13 @@ The two common-matrix Stokes RHS and full original equation/constraint checks
 remain. New records identify the fixed correction method, count and iterates;
 old root-array layouts and their saved provenance remain readable.
 
-The implemented scheme registry contains six names: `imex_euler/imex_euler_mrsav`,
-`sdirk2/sdirk2_mrsav`, and `sdirk3/sdirk3_mrsav`. They have velocity design orders
-1/2/3 and 1/2/4 stages. All support fixed and prescribed positive steps; the four
-SDIRK schemes additionally provide embedded I/PI adaptivity. Euler has no embedded
-or step-doubling estimator. Current spatial families include no-slip MAC, Legendre, doubly
+The registry contains eight ordinary/SAV pairs. The [CPU defaults](sdirk-defaults.md) for orders 1–4 are
+`imex_euler`, `sdirk2_3e`, `sdirk3_4t` and `sdirk74_mom` with 1/3/4/7 implicit solves per step.
+`sdirk3_7m` offers seven stages at order three. `sdirk2`, `sdirk3` and `sdirk74` keep their former
+2/4/7-stage tables. Each SAV variant appends `_mrsav` to the concrete name stored for replay.
+All support fixed and prescribed positive steps. Orders two and three and the new fourth-order pair
+provide embedded field estimates for I/PI. Euler and the original `sdirk74` pair have no embedded
+estimate. The resident CUDA choice remains `sdirk3_mrsav`. Current spatial families include no-slip MAC, Legendre, doubly
 periodic Fourier, Channel MAC, Fourier–Legendre channels and Taylor–Hood P2/P1 FEM.
 Experiment-specific choices can be narrower than the common solver API.
 

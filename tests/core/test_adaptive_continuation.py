@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from solver.adaptivity import PIController, ScalarErrorControl, integrate_adaptive
+from solver.adaptivity import PIController, ScalarAmplitudeControl, ScalarErrorControl, integrate_adaptive
 from solver.schemes.registry import make_scheme
 from solver.schemes.sdirk3_mrsav import SDIRK3MRSAV
 from tests.references.ode import ODEModel, State
@@ -60,6 +60,36 @@ def test_bounded_history_and_joint_pi_continuation_keep_the_natural_trajectory()
     np.testing.assert_allclose(tail.final.velocity, full.final.velocity, rtol=0., atol=1e-13)
     assert abs(tail.final.r-full.final.r) < 1e-13
     assert np.linalg.norm(full.final.velocity-model.exact(.4)) < 1e-3
+
+
+def test_bounded_history_and_first_order_amplitude_continuation_keep_natural_trajectory():
+    model = ODEModel()
+    initial = State(0., model.exact(0.))
+    controller = PIController(atol=1e-8, rtol=1e-5, max_step=.015,
+                              proportional=.8, integral=.3)
+    options = {
+        'controller': controller,
+        'scalar_control': ScalarAmplitudeControl(atol=1e-4, estimator_order=1),
+    }
+    full = integrate_adaptive(model, SDIRK3MRSAV(1000.), initial, .08, .001, **options)
+    assert full.status == 'complete' and full.accepted_steps == 9
+
+    reached = []
+    prefix = integrate_adaptive(model, SDIRK3MRSAV(1000.), initial, None, .001,
+                                end_time=.08, retain_history=False,
+                                on_advance=lambda result: reached.append(result.final.t),
+                                pause_requested=lambda: len(reached) == 4, **options)
+    assert prefix.status == 'paused' and prefix.accepted_steps == 4
+    assert prefix.continuation.previous_r == prefix.attempts[-1]['error_r']
+    tail = integrate_adaptive(model, SDIRK3MRSAV(1000.), prefix.final, None, .001,
+                              end_time=.08, retain_history=False, continuation=prefix.continuation,
+                              **options)
+    assert tail.status == 'complete' and tail.final.t == full.final.t == .08
+    assert tail.continuation.accepted_steps == full.accepted_steps
+    assert tail.continuation.attempted_steps == full.attempted_steps
+    assert tail.continuation.previous_r == full.continuation.previous_r
+    np.testing.assert_allclose(tail.final.velocity, full.final.velocity, rtol=0., atol=1e-13)
+    assert abs(tail.final.r-full.final.r) < 1e-13
 
 
 @pytest.mark.parametrize('retain_history', [True, False])

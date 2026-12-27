@@ -1,6 +1,6 @@
 # 二维全非周期矩形的双强无散 Legendre MHD
 
-[CPU 模型](../solver/spectral/mhd.py)使用矩形 $[0,L_x] \times [0,L_y]$，常数运动黏度 $\nu>0$ 和磁扩散率 $\eta>0$。磁场以 Alfvén 速度为单位，密度归一化。默认四壁静止无滑移，$B\cdot n=0$，电流 $j=0$ 作为自然条件。切向磁场可以非零。
+[CPU 模型](../solver/spectral/mhd.py)使用矩形 $[0,L_x] \times [0,L_y]$，常数运动黏度 $\nu>0$ 和磁扩散率 $\eta>0$。磁场以 Alfvén 速度为单位，密度归一化。默认四壁静止无滑移；磁场可取任意均匀背景 $B_0$，默认 $B_0=0$ 时 $B\cdot n=0$，非零背景时总法向磁通等于 $n\cdot B_0$。电流 $j=0$ 作为自然条件，切向磁场可以非零。
 
 ## 从物理初值开始
 
@@ -28,9 +28,18 @@ m.close()
 
 ## 空间与方程
 
-记 $\nabla^\perp a=(a_y,-a_x)$，$\omega=v_x-u_y$，$j=\partial_x B_y-\partial_y B_x=-\Delta a$。速度沿用[夹持流函数旋度空间](solenoidal.md)。磁势用 $\phi_i=P_i-P_{i+2}$ 的张量积，$0\le i<n$，$B=\nabla^\perp a$。两场的无散性都来自多项式混合偏导可交换。速度有 $(n-2)^2$ 个独立系数，磁场有 $n^2$ 个。磁势在整条边界为零，因此法向磁通为零。对有限阶近似，壁上 $j$ 不必逐点为零。
+记 $\nabla^\perp a=(a_y,-a_x)$，$\omega=v_x-u_y$，$j=\partial_x B_y-\partial_y B_x=-\Delta a$。速度沿用[夹持流函数旋度空间](solenoidal.md)。磁势用 $\phi_i=P_i-P_{i+2}$ 的张量积，$0\le i<n$，总磁场为
+$B=B_0+\nabla^\perp a$，其中 $B_0=(B_{0x},B_{0y})$ 是可选的均匀背景场（默认零）。
+构造函数的关键字参数 `background_bx`、`background_by` 给出 $B_0$，状态仍只存扰动 $a$。
+两场的无散性都来自多项式混合偏导可交换。速度有 $(n-2)^2$ 个独立系数，磁场有 $n^2$ 个。
+磁势在整条边界为零，因此扰动法向磁通为零，总法向磁通等于 $n\cdot B_0$；切向磁场可以非零。
+对有限阶近似，壁上 $j$ 不必逐点为零。总场通过 `sample`、`evaluate` 返回；`project` 接收物理总场，
+先减去背景再投影扰动。
 
-动量方程左侧非线性为 $(-\omega v+jB_y,\ \omega u-jB_x)$。感应方程对 $C=\nabla^\perp c$ 的非线性为 $-(uB_y-vB_x,\operatorname{curl}C)$。静壁下以解自测，两者在同一 Gauss 网格上功率相消。恢复的压力是旋转形式的阶段乘子。按对流形式动量方程含 $-(B\cdot\nabla)B+\nabla p$ 的约定，旋转形式对应 $p+(|U|^2-|B|^2)/2$，阶段乘子还受时间离散和规范约束。
+动量方程左侧非线性为 $(-\omega v+jB_y,\ \omega u-jB_x)$，其中 $(B_x,B_y)$ 是总磁场；
+感应方程对 $C=\nabla^\perp c$ 的非线性为 $-(uB_y-vB_x,\operatorname{curl}C)$，也使用总场。
+静壁下以解自测，两者在同一 Gauss 网格上功率相消。均匀背景场满足 $\nabla\times B_0=0$、$\nabla\cdot B_0=0$，
+只进入这两个乘积项，不改变 $j$ 与磁扩散算子；零速度、零扰动磁势加任意均匀背景仍是精确稳态。恢复的压力是旋转形式的阶段乘子。按对流形式动量方程含 $-(B\cdot\nabla)B+\nabla p$ 的约定，旋转形式对应 $p+(|U|^2-|B|^2)/2$，阶段乘子还受时间离散和规范约束。
 
 ### 通量组装与外场边界功
 
@@ -69,7 +78,7 @@ $$
 
 ## 自适应与续算
 
-六种共用时间格式可给定步序。四种 SDIRK 格式使用 I 或 PI 控制时，嵌入估计器的 `error_u` 采用速度与磁场的联合能量范数。SAV 可另设标量控制器。以下代码接在上例 `m.close()` 前。用独立路径存放各接受节点，写入拒绝覆盖。调用者须提供足以复建计算的配置，包括外力标识、代码版本、格式、控制器和绝对终点。
+[注册表](sdirk-defaults.md)中各格式均可给定步序。使用支持 I 或 PI 的嵌入格式时，嵌入估计器的 `error_u` 采用速度与磁场的联合能量范数。SAV 可另设标量控制器。以下代码接在上例 `m.close()` 前。用独立路径存放各接受节点，写入拒绝覆盖。调用者须提供足以复建计算的配置，包括外力标识、代码版本、格式、控制器和绝对终点。
 
 ```python
 from pathlib import Path
@@ -140,6 +149,10 @@ python -m tools.benchmark_legendre_mhd --cuda --run-id mhd-h100 --sizes 32 64 12
 `cupy_pool_reserved_bytes` 是默认内存池当时的保留量，不能代表峰值显存。
 
 ## 光滑顶盖与固定竖直磁通
+
+`tools.legendre_mhd_lid` 选 `--backend cpu` 时默认 `sdirk3_4t_mrsav`。
+`--scheme sdirk3_mrsav` 可复算下面的历史格式，`--scheme sdirk3_7m_mrsav` 可试七阶段三阶。
+CUDA 仍只用 `sdirk3_mrsav`。运行清单保存解析后的名称，细化比较要求方法名一致。
 
 [CPU 顶盖模型](../solver/spectral/mhd_lid.py)以 $U=U_L+U_h$ 和 $B=(0,b)+\nabla^\perp a_h$ 计算，
 状态只存 $U_h$ 和 $a_h$。给定初值使用物理总量做投影。下面的零系数表示从稳恒速度提升及均匀背景磁场启动。

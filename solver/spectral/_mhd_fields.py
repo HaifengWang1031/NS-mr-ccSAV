@@ -62,14 +62,22 @@ def weak_load(X: Axis, Y: Axis, w: Array, fx: Array, fy: Array, gx: Array, gy: A
 
 def weighted_fluxes(z: Array, X: Axis, Y: Axis, w: Array,
                     lift: tuple[Array, Array, Array] | None = None,
-                    background: float = 0.) -> tuple[Array, Array, Array]:
-    """The two independent entries of the traceless stress and the EMF."""
+                    background: float = 0., background_x: float = 0.) -> tuple[Array, Array, Array]:
+    """The two independent entries of the traceless stress and the EMF.
+
+    ``background`` is the vertical component and ``background_x`` the horizontal
+    component of a uniform imposed field added to the perturbation represented by
+    the magnetic potential.  The defaults reproduce the original zero-field model.
+    """
     u, v, bx, by = reconstruct(z, X, Y, curls=False)
     if lift is not None:
         u += lift[0]
         v += lift[1]
-    # Remove the constant background stress before squaring the total field.
-    # Its divergence is zero and its traction against a tangential lid vanishes.
+    bx += background_x
+    # Remove the constant vertical background stress before squaring the total
+    # field.  Its divergence is zero and its traction against a tangential lid
+    # vanishes.  A horizontal background contributes a constant to `normal` whose
+    # gradient is zero, so it may be kept in the total-field expression.
     normal = .5*w*(u*u-v*v-bx*bx+by*(by+2*background))
     by += background
     return normal, w*(u*v-bx*by), w*(u*by-v*bx)

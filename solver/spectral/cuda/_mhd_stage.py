@@ -29,13 +29,14 @@ if TYPE_CHECKING:
 # The magnetic y input is the positive derivative of a, so negate it here.
 weighted_fluxes = cp.ElementwiseKernel(
     'float64 uh, float64 vh, float64 bx, float64 ax, float64 weight, '
-    'float64 gu, float64 gv, float64 background',
+    'float64 gu, float64 gv, float64 background, float64 background_x',
     'float64 normal, float64 shear, float64 emf',
     '''
-    const double u = uh + gu, v = vh + gv, by = background - ax;
-    normal = .5 * weight * (u*u - v*v - bx*bx + ax*(ax - 2.*background));
-    shear = weight * (u*v - bx*by);
-    emf = weight * (u*by - v*bx);
+    const double u = uh + gu, v = vh + gv;
+    const double total_bx = bx + background_x, by = background - ax;
+    normal = .5 * weight * (u*u - v*v - total_bx*total_bx + ax*(ax - 2.*background));
+    shear = weight * (u*v - total_bx*by);
+    emf = weight * (u*by - v*total_bx);
     ''', 'legendre_mhd_weighted_fluxes',
 )
 lid_volume_work = cp.ElementwiseKernel(
@@ -110,11 +111,12 @@ class StageOps:
         cont, div = modal.max(), physical.max()
         valid = (cp.isfinite(velocity).all() & cp.isfinite(pressure).all()
                  & (residual <= STAGE_TOLERANCE)
-                 & (cp.maximum(cont, div) <= model.tolerance*(1+cp.abs(velocity).max())))
+                 & (div <= model.tolerance*(1+cp.abs(velocity).max())))
         return cp.concatenate((linear, cp.stack((residual, cont, div, valid))))
 
     def finish(self, t: float, velocity: cp.ndarray, r: cp.ndarray, embedded: cp.ndarray,
                linear: cp.ndarray, stages: list[PendingStage]) -> Trial:
-        records = download_stage_records(stages, backend='CUDA Legendre', equation='MHD')
+        records = download_stage_records(stages, backend='CUDA Legendre', equation='MHD',
+                                         constraint='constraint_ratio')
         state = LegendreState(t, records[-1].r, velocity, r, self.model._owner)
         return Trial(state, records, embedded)

@@ -126,7 +126,7 @@ CPU 与 CUDA 的 `model.solve`、`model.solve_columns` 都返回横向速度坐�
 [FourierMHD](../solver/fourier/mhd.py) 在乘积内积下推进两场，分别使用黏性与磁扩散率。
 非线性和移位响应均使用横向坐标。感应方程用反对称通量，阶段检查覆盖约化方程和两场全部格点的散度。
 `solve_vector_columns` 单独检查完整分量右端，保留纵向误差供诊断。消去的压力以空数组表示，
-公开范数为零。六种注册格式的零解回归只验证接口，非零算例的精度与稳定性另行验证。
+公开范数为零。各注册格式的零解回归只验证接口，非零算例的精度与稳定性另行验证。
 
 [ForcedFourierMHD](../solver/fourier/forced_mhd.py) 是独立受迫扩展：两场共用正乘子
 `nu_plus*|k|^4+nu_minus*|k|^-4+drag`，零模的逆幂取零、常数摩擦保留。共同格式仍

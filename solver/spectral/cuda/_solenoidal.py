@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from math import isfinite
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from weakref import finalize
 
@@ -11,6 +12,7 @@ from cupyx.scipy.sparse import csr_matrix
 
 from solver.column_checks import ColumnChecks
 from solver.spectral.assembly import Space
+from solver.spectral.basis import mass_reference, stiffness_reference
 from solver.spectral.solenoidal import SolenoidalStokes
 from solver.spectral.solenoidal_pressure import PressureRecovery
 
@@ -58,6 +60,9 @@ class _Rows:
         result = _APPLY_ROWS(self.data, self.indices, self.offsets, cp.ascontiguousarray(values),
                              self.rows, self.cols, size=values.size//self.cols*self.rows)
         return result.reshape(*values.shape[:-1], self.rows)
+
+
+_MODAL_ROUNDOFF_SAFETY = 16.
 
 
 class _ReducedSystem:
@@ -135,7 +140,8 @@ class _ReducedSystem:
 class CurlStokes(VelocityForms):
     """Restrict only the linear solve to the exact polynomial divergence kernel."""
 
-    def __init__(self, space: Space, tolerance: float, linear_solver: str = 'direct') -> None:
+    def __init__(self, space: Space, tolerance: float, linear_solver: str = 'direct', *,
+                 stiffness_scale: np.ndarray | None = None) -> None:
         host = SolenoidalStokes(space, tolerance=tolerance)
         super().__init__(space)
         self.tolerance = tolerance
@@ -144,9 +150,31 @@ class CurlStokes(VelocityForms):
         self._z = _Rows(host.Z)
         self._zt = _Rows(host.Z.T.tocsr())
         self._d = _Rows(host.D)
+        self._d_abs = _Rows(abs(host.D).tocsr())
+        self._dz_abs = _Rows((abs(host.D) @ abs(host.Z)).tocsr())
         self._dt = _Rows(host.D.T.tocsr())
         self.reduced: _ReducedSystem | WoodburySolver
-        if linear_solver == 'woodbury':
+        if stiffness_scale is not None:
+            import scipy.sparse as sp
+
+            if linear_solver != 'direct':
+                raise ValueError('Weighted stiffness requires the direct solver')
+            n = space.size
+            if stiffness_scale.shape != (n,) or np.any(stiffness_scale <= 0):
+                raise ValueError('Expected one positive stiffness weight per mode')
+            self._mx[2] *= cp.asarray(stiffness_scale)
+            self._my[2] *= cp.asarray(stiffness_scale)
+            mass_x = sp.csr_matrix(mass_reference(n)*(space.lx/2))
+            mass_y = sp.csr_matrix(mass_reference(n)*(space.ly/2))
+            dx = sp.diags(stiffness_reference(n).diagonal()*(2/space.lx)*stiffness_scale)
+            dy = sp.diags(stiffness_reference(n).diagonal()*(2/space.ly)*stiffness_scale)
+            stiffness = sp.kron(dx, mass_y, format='csr') + sp.kron(mass_x, dy, format='csr')
+            z = host.Z
+            reduced = sum(block.T @ (stiffness @ block) for block in (z[:n*n], z[n*n:]))
+            forms = SimpleNamespace(reduced_mass=host.reduced_mass,
+                                    reduced_stiffness=((reduced+reduced.T)*.5).tocsr())
+            self.reduced = _ReducedSystem(forms)
+        elif linear_solver == 'woodbury':
             from ._woodbury import WoodburySolver
 
             self.reduced = WoodburySolver(space)
@@ -169,9 +197,10 @@ class CurlStokes(VelocityForms):
             raise ValueError('Require finite mass, viscosity >= 0 and at least one nonzero')
         if isinstance(self.reduced, _ReducedSystem):
             rhs = self._zt(load)
-            velocity = self._z(self.reduced.solve(rhs.T, mass, viscosity).T)
+            coefficients = self.reduced.solve(rhs.T, mass, viscosity).T
+            velocity = self._z(coefficients)
             defect = self._momentum(velocity, mass, viscosity) - load
-            return self._checked(load, rhs, velocity, defect)
+            return self._checked(load, rhs, velocity, defect, coefficients)
 
         packed = self.reduced.solve_refined(load, mass, viscosity, self._refined)
         return StokesBatch.unpack(packed, load, self._pressure.weights.size)
@@ -188,18 +217,28 @@ class CurlStokes(VelocityForms):
         coefficients -= system.apply(self._zt(defect).T)
         velocity = self._z(coefficients.T)
         defect = self._momentum(velocity, system.mass, system.viscosity) - load
-        return self._checked(load, rhs, velocity, defect).pack(cp)
+        return self._checked(load, rhs, velocity, defect, coefficients).pack(cp)
 
     def _checked(self, load: cp.ndarray, rhs: cp.ndarray, velocity: cp.ndarray,
-                 defect: cp.ndarray) -> StokesBatch:
+                 defect: cp.ndarray, coefficients: cp.ndarray) -> StokesBatch:
         pressure = self._pressure.recover(defect)
 
         # Check both the curl tests and every original momentum row after recovery.
         projected = cp.max(cp.abs(self._zt(defect)), axis=1)/(1+cp.max(cp.abs(rhs), axis=1))
         full = cp.max(cp.abs(defect + self.gradient(pressure)), axis=1)/(1+cp.max(cp.abs(load), axis=1))
         residual = cp.maximum(projected, full)
-        divergence = cp.max(cp.abs(self.divergence(velocity)), axis=1)
+        # u=Z c is algebraically divergence-free. Floating-point evaluation of
+        # D Z c has cancellation proportional to both the represented velocity
+        # and the reduced coefficients that formed it. Compare the raw modal
+        # residual with that a-posteriori roundoff bound, not with the physical
+        # PDE tolerance. Physical divergence remains a downstream hard check.
+        modal = cp.max(cp.abs(self._d(velocity)), axis=1)
+        scale_u = cp.max(self._d_abs(cp.abs(velocity)), axis=1)
+        scale_c = cp.max(self._dz_abs(cp.abs(coefficients)), axis=1)
+        roundoff = (_MODAL_ROUNDOFF_SAFETY*np.finfo(np.float64).eps
+                    * (1. + scale_u + scale_c))
+        modal_ratio = modal/roundoff
         norm = cp.max(cp.abs(velocity), axis=1)
         valid = (cp.isfinite(norm) & cp.isfinite(pressure).all(axis=1)
-                 & (residual <= self.tolerance) & (divergence <= self.tolerance*(1.+norm)))
-        return StokesBatch(velocity, pressure, ColumnChecks(residual, divergence, valid).rows(cp))
+                 & cp.isfinite(modal_ratio) & (residual <= self.tolerance) & (modal_ratio <= 1.))
+        return StokesBatch(velocity, pressure, ColumnChecks(residual, modal_ratio, valid).rows(cp))

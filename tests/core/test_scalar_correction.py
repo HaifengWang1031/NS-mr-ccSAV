@@ -8,7 +8,7 @@ from solver.schemes.registry import make_scheme, scheme_info
 from tests.references.ode import ODEModel, State
 
 
-@pytest.mark.parametrize(('order', 'count'), [(1, 1), (2, 1), (3, 2)])
+@pytest.mark.parametrize(('order', 'count'), [(1, 1), (2, 1), (3, 2), (4, 3)])
 def test_frozen_updates_match_independent_coupled_block_system(order, count):
     L = np.array([[1.8, .2], [.2, 1.4]])
     B, rhs_u = np.array([.7, -.4]), np.array([.6, -.2])
@@ -29,7 +29,7 @@ def test_frozen_updates_match_independent_coupled_block_system(order, count):
     assert result.factor == pytest.approx(q)
 
 
-@pytest.mark.parametrize('name', ['imex_euler_mrsav', 'sdirk2_mrsav', 'sdirk3_mrsav'])
+@pytest.mark.parametrize('name', ['imex_euler_mrsav', 'sdirk2_mrsav', 'sdirk3_mrsav', 'sdirk74_mrsav'])
 def test_stage_counts_predictors_and_two_stokes_columns_without_root_finding(name, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError('Fixed corrections must not call polynomial root finding')
@@ -50,7 +50,7 @@ def test_stage_counts_predictors_and_two_stokes_columns_without_root_finding(nam
     previous = initial.r
     for stage in trial.stages:
         assert stage.correction_predictor == previous
-        assert len(stage.corrections) == info.n_corrections == (2 if info.order == 3 else 1)
+        assert len(stage.corrections) == info.n_corrections == max(1, info.order-1)
         assert stage.r == stage.corrections[-1]
         z = previous if info.n_corrections == 1 else stage.corrections[-2]
         assert stage.frozen_factor == pytest.approx(sum(z**j for j in range(info.order)))
@@ -81,7 +81,7 @@ def test_overflowing_response_pairing_rejects_trial_and_preserves_accepted_state
         assert 'FloatingPointError' in attempt['reason']
 
 
-@pytest.mark.parametrize('invalid', [{'order': 4}, {'dt': 0.}, {'d': -1.}, {'beta': -.01}])
+@pytest.mark.parametrize('invalid', [{'order': 5}, {'dt': 0.}, {'d': -1.}, {'beta': -.01}])
 def test_invalid_scalar_parameters_remain_input_errors(invalid):
     inputs = dict(predictor=0., dt=.1, d=1., rhs=0., alpha=0., beta=0., order=3)
     with pytest.raises(ValueError):
